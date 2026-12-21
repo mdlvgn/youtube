@@ -8600,12 +8600,77 @@ def sorted_library_items(library,mode):
     return [item for _,item in known]+unknown
 
 
-SECRETS_CHANNEL = "UC38MST1QfDAypgrjjr6FPBw"
+CHANNEL_ID_RE = re.compile(r"UC[\w-]{22}", re.ASCII)
 
-def secrets_catalog():
+
+def find_youtube_channels(query):
+    from yt_dlp import YoutubeDL
+    query = query.strip()
+    if not query:
+        return {}
+    options = dict(quiet=True, extract_flat=True, skip_download=True,
+                   socket_timeout=12, retries=1, extractor_retries=1, lazy_playlist=True)
+    found = {}
+    def add(cid, name, handle=""):
+        if CHANNEL_ID_RE.fullmatch(cid or "") and name:
+            found.setdefault(cid,(name.strip(),handle or ""))
+    if query.startswith(("https://","http://","www.youtube.com/","youtube.com/","m.youtube.com/")):
+        url = urlsplit(query if "://" in query else "https://"+query)
+        if url.hostname not in ("www.youtube.com","youtube.com","m.youtube.com"):
+            return {}
+        from urllib.parse import unquote
+        parts = unquote(url.path).strip("/").split("/")
+        if parts[0].startswith("@"):
+            query = parts[0]
+        elif parts[0]=="channel" and len(parts)>1 and CHANNEL_ID_RE.fullmatch(parts[1]):
+            query = parts[1]
+        else:
+            return {}
+    if query.startswith("@") or CHANNEL_ID_RE.fullmatch(query):
+        if query.startswith("@") and not re.fullmatch(r"@[\w.\-·]{1,100}",query):
+            return {}
+        path = quote(query,safe="@") if query.startswith("@") else "channel/"+query
+        with YoutubeDL(dict(options,playlistend=1)) as ydl:
+            info=ydl.extract_info("https://www.youtube.com/"+path+"/videos",download=False)
+            add(info.get("channel_id") or info.get("id"),info.get("channel") or info.get("uploader") or info.get("title"),info.get("uploader_id"))
+        return found
+    # Recherche dédiée aux chaînes. En secours, proposer les auteurs de vidéos.
+    try:
+        response=requests.get("https://www.youtube.com/results",
+            params={"search_query":query,"sp":"EgIQAg==","hl":"fr"},
+            headers={"User-Agent":"Mozilla/5.0"},timeout=(4,9))
+        response.raise_for_status()
+        match=re.search(r'\bytInitialData\s*=\s*',response.text)
+        if match:
+            data,_=json.JSONDecoder().raw_decode(response.text[match.end():].lstrip())
+            stack=[data.get("contents",{})]
+            while stack and len(found)<12:
+                node=stack.pop()
+                if isinstance(node,list):
+                    stack.extend(reversed(node))
+                elif isinstance(node,dict):
+                    ch=node.get("channelRenderer") or {}
+                    if ch:
+                        title=ch.get("title") or {}
+                        name=title.get("simpleText") or "".join(x.get("text","") for x in title.get("runs",[]))
+                        handle=ch.get("navigationEndpoint",{}).get("browseEndpoint",{}).get("canonicalBaseUrl","").strip("/")
+                        add(ch.get("channelId"),name,handle)
+                    stack.extend(reversed(list(node.values())))
+    except (requests.RequestException,ValueError,TypeError,AttributeError):
+        pass
+    if not found:
+        with YoutubeDL(options) as ydl:
+            results=ydl.extract_info("ytsearch20:"+query,download=False)
+            for item in results.get("entries",[]):
+                if item:
+                    add(item.get("channel_id"),item.get("channel") or item.get("uploader"),item.get("uploader_id"))
+    return found
+
+
+def channel_catalog(channel_id):
     from yt_dlp import YoutubeDL
     # La playlist des mises en ligne inclut les formats courts et les rediffusions.
-    playlist = "UU" + SECRETS_CHANNEL[2:]
+    playlist = "UU" + channel_id[2:]
     url = "https://www.youtube.com/playlist?list=" + playlist
     opts = dict(extract_flat=True, skip_download=True, quiet=True,
                 socket_timeout=20, retries=2, extractor_retries=2,
@@ -8613,10 +8678,10 @@ def secrets_catalog():
     videos = {}
     with YoutubeDL(opts) as ydl:
         data = ydl.extract_info(url, download=False)
-        if data.get("id") != playlist or data.get("channel_id") not in (None,"",SECRETS_CHANNEL):
+        if data.get("id") != playlist or data.get("channel_id") not in (None,"",channel_id):
             raise ValueError("La chaîne ne correspond pas.")
         for row in data["entries"]:
-            if not row or row.get("channel_id") not in (None,"",SECRETS_CHANNEL):
+            if not row or row.get("channel_id") not in (None,"",channel_id):
                 continue
             vid = row.get("id") or ""
             title = (row.get("title") or "").strip()
@@ -8630,7 +8695,7 @@ def secrets_catalog():
     return videos
 
 
-def merge_secrets(videos):
+def merge_channel(videos,channel_name):
     with LIBRARY_EXPORT_LOCK:
         library = load_library()
         known = {r["id"] for r in library}
@@ -8640,7 +8705,7 @@ def merge_secrets(videos):
             if vid in known:
                 continue
             record = new_record(vid)
-            record.update(title=title,channel="Secrets d'Histoire - France Télévisions",
+            record.update(title=title,channel=channel_name,
                           discovery_pending_analysis=True,saved_at=stamp)
             added.append(record)
         if added:
@@ -8648,30 +8713,53 @@ def merge_secrets(videos):
         return len(added)
 
 
-def secrets_controls():
-    with st.expander("Secrets d’Histoire · Import et sauvegarde", expanded=True):
-        st.caption("Importe les vidéos publiques trouvées, extraits et Shorts compris. Les fiches existantes restent intactes. L’analyse se lance séparément.")
-        if st.button("Importer les vidéos de Secrets d’Histoire",disabled=bool(st.session_state.get("analysis_job"))):
-            st.session_state.pop("secrets_notice",None)
+def channel_controls():
+    state=st.session_state
+    with st.container(border=True):
+        query=st.text_input("Rechercher une chaîne YouTube", placeholder="Nom de chaîne, @identifiant ou lien YouTube",key="channel_query",max_chars=200).strip()
+        if query!=state.get("channel_last_query"):
+            state.pop("channel_choices",None)
+            state.pop("channel_notice",None)
+            state["channel_last_query"]=query
+        if st.button("Rechercher",key="channel_lookup",disabled=not query):
+            state.pop("channel_choices",None)
+            state.pop("channel_notice",None)
             try:
-                with st.spinner("Lecture de la chaîne YouTube…"):
-                    videos = secrets_catalog()
-            except Exception as exc:
-                st.error(f"Catalogue YouTube inaccessible ({type(exc).__name__}). Aucun ajout. Réessayez plus tard.")
-            else:
+                with st.spinner("Recherche sur YouTube…"):
+                    state["channel_choices"]=find_youtube_channels(query)
+            except Exception:
+                st.error("Recherche YouTube indisponible. Réessayez avec le lien de la chaîne ou son @identifiant.")
+        choices=state.get("channel_choices")
+        if choices=={}:
+            st.info("Aucune chaîne trouvée. Essayez son @identifiant ou son lien YouTube.")
+        if choices:
+            cid=st.selectbox("Chaîne à importer",list(choices),
+                format_func=lambda k:choices[k][0]+" · "+(choices[k][1] or k))
+            name=choices[cid][0]
+            st.markdown(f"[Vérifier la chaîne sur YouTube](https://www.youtube.com/channel/{cid})")
+            st.caption("Ajoute les vidéos publiques accessibles, y compris les Shorts et les extraits. Les fiches existantes restent intactes. L’analyse se lance séparément.")
+            if st.button("Récupérer tout",type="primary",disabled=bool(state.get("analysis_job") or state.get("excel_pending"))):
+                state.pop("channel_notice",None)
                 try:
-                    with st.spinner("Enregistrement dans Excel…"):
-                        count = merge_secrets(videos)
+                    with st.spinner("Lecture du catalogue YouTube…"):
+                        videos=channel_catalog(cid)
                 except Exception as exc:
-                    st.error(f"Échec de l’enregistrement Excel ({type(exc).__name__}).")
+                    st.error(f"Catalogue indisponible ou vide ({type(exc).__name__}). Aucun ajout.")
                 else:
-                    st.session_state["secrets_notice"] = f"{len(videos)} vidéos trouvées · {count} ajoutées · {len(videos)-count} déjà présentes. Téléchargez le classeur pour conserver vos ajouts."
-                    st.rerun()
-        if st.session_state.get("secrets_notice"):
-            st.success(st.session_state["secrets_notice"])
-            st.download_button("Télécharger la bibliothèque Excel",LIBRARY_XLSX.read_bytes(),
-                               file_name=LIBRARY_XLSX.name,
-                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                    try:
+                        with st.spinner("Enregistrement dans Excel…"):
+                            count=merge_channel(videos,name)
+                    except Exception as exc:
+                        st.error(f"Enregistrement impossible ({type(exc).__name__}). Réessayez après avoir vérifié le classeur.")
+                    else:
+                        state["channel_notice"]=(cid,f"{name} · {len(videos)} vidéos trouvées · {count} ajoutées · {len(videos)-count} déjà présentes.")
+                        st.rerun()
+            notice=state.get("channel_notice")
+            if notice and notice[0]==cid:
+                st.success(notice[1])
+        st.download_button("Télécharger la bibliothèque Excel",LIBRARY_XLSX.read_bytes(),
+                           file_name=LIBRARY_XLSX.name,
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 def render_library(library):
@@ -8688,7 +8776,7 @@ def render_library(library):
         analysis_light_poll()
     if not library:
         st.info("Aucune vidéo enregistrée pour le moment.")
-    secrets_controls()
+    channel_controls()
     ordered=sorted_library_items(library,mode)
     if len(ordered)>30:
         pages=(len(ordered)+29)//30
