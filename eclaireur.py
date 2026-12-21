@@ -8794,7 +8794,7 @@ def find_youtube_channels(query):
     return found
 
 
-def channel_video_allowed(row, min_minutes=0):
+def channel_video_allowed(row):
     for key in ("url","webpage_url","original_url"):
         if "/shorts/" in str(row.get(key) or "").lower():
             return False
@@ -8802,15 +8802,10 @@ def channel_video_allowed(row, min_minutes=0):
     title="".join(ch for ch in title if not unicodedata.combining(ch)).replace("_"," ")
     if re.search(r"\b(?:shorts?|youtubeshorts|extraits?|excerpts?|teasers?|trailers?|bandes?[\s–—-]+annonces?|best[ -]+of|highlights?|sneak[ -]+peek)\b|(?:^|[#|:(\[–—-])\s*(?:official\s+)?clips?\b|\bclips?\s*$",title):
         return False
-    if min_minutes:
-        try:
-            return float(row.get("duration") or 0)>=min_minutes*60
-        except (ValueError,TypeError):
-            return False
-    return True
+    return duration_seconds(row.get("duration")) > 15 * 60
 
 
-def channel_catalog(channel_id,min_minutes=0):
+def channel_catalog(channel_id):
     from yt_dlp import YoutubeDL
     if not CHANNEL_ID_RE.fullmatch(channel_id):
         raise ValueError("Identifiant de chaîne invalide.")
@@ -8832,7 +8827,7 @@ def channel_catalog(channel_id,min_minutes=0):
                 continue
             if row.get("availability") in ("private","premium_only","subscriber_only","needs_auth"):
                 continue
-            if channel_video_allowed(row,min_minutes):
+            if channel_video_allowed(row):
                 videos[vid] = (title,duration_seconds(row.get("duration")))
     return videos
 
@@ -8883,14 +8878,12 @@ def channel_controls():
                 format_func=lambda k:choices[k][0]+" · "+(choices[k][1] or k))
             name=choices[cid][0]
             st.markdown(f"[Vérifier la chaîne sur YouTube](https://www.youtube.com/channel/{cid})")
-            st.caption("Import depuis l’onglet Vidéos, hors Shorts et extraits repérés dans les titres. Seules les durées manquantes sont complétées sur les fiches existantes.")
-            min_minutes=st.number_input("Durée minimale en minutes",min_value=0,max_value=600,value=0,step=1,
-                help="0 désactive le seuil. Pour limiter les extraits sans mention dans le titre, choisissez par exemple 15 minutes. Avec un seuil actif, les durées inconnues sont exclues.")
+            st.caption("Import des vidéos de plus de 15 minutes, hors Shorts et extraits repérés dans les titres. Seules les durées manquantes sont complétées sur les fiches existantes.")
             if st.button("Récupérer tout",type="primary",disabled=bool(state.get("analysis_job") or state.get("excel_pending"))):
                 state.pop("channel_notice",None)
                 try:
                     with st.spinner("Lecture du catalogue YouTube…"):
-                        videos=channel_catalog(cid,min_minutes)
+                        videos=channel_catalog(cid)
                 except Exception as exc:
                     st.error(f"Catalogue indisponible ou vide ({type(exc).__name__}). Aucun ajout.")
                 else:
@@ -8907,6 +8900,53 @@ def channel_controls():
                 st.success(notice[1])
 
 
+@lru_cache(maxsize=384)
+def library_search_text(text):
+    text=re.sub(r"\[\d{1,3}:\d\d(?::\d\d)?\]", " ", text)
+    text=normalized(text).replace("œ","oe").replace("æ","ae")
+    return re.sub(r"[\W_]+"," ",text).strip()
+
+
+def library_matches(record,needle):
+    people=record.get("manual_people")
+    if people is None:
+        people=record.get("verified_person_details")
+        if people is None:
+            people=record.get("person_details") or record.get("people") or []
+    names=list(people)
+    if not record.get("manual_people_exact"):
+        names.extend(record.get("ocr_people") or [])
+    def name(p):
+        return str((p.get("name") if isinstance(p,dict) else p) or "")
+    hits=[]
+    if needle in library_search_text(record.get("title") or ""):
+        hits.append("Titre")
+    if any(needle in part for part in
+           library_search_text_names(tuple(name(p) for p in names))):
+        hits.append("Personnes mentionnées")
+    for label,field in (("Transcription","transcript"),("Transcription OCR","ocr_transcript")):
+        if needle in library_search_text(record.get(field) or ""):
+            hits.append(label)
+    return hits
+
+
+@lru_cache(maxsize=384)
+def library_search_text_names(names):
+    return tuple(library_search_text(n) for n in names)
+
+
+def filter_library(library,query):
+    needle=library_search_text(query)
+    if not needle:
+        return library,{}
+    matches={}
+    for record in library:
+        hits=library_matches(record,needle)
+        if hits:
+            matches[record["id"]]=hits
+    return [r for r in library if r["id"] in matches],matches
+
+
 def render_library(library):
     if "video_url" in st.session_state:
         st.session_state["video_url"]=st.session_state["video_url"]
@@ -8921,11 +8961,22 @@ def render_library(library):
         analysis_light_poll()
     if not library:
         st.info("Aucune vidéo enregistrée pour le moment.")
-    channel_controls()
-    ordered=sorted_library_items(library,mode)
+    query=st.text_input("Rechercher dans ma bibliothèque",
+        placeholder="Titre, personne ou passage de transcription…",key="library_query",
+        help="Recherche dans toutes les fiches, y compris les transcriptions OCR. Les accents et les majuscules sont ignorés.")
+    filtered,matches=filter_library(library,query)
+    if library_search_text(query):
+        if filtered:
+            st.caption(f"{len(filtered)} résultat(s) sur {len(library)} vidéos")
+        else:
+            st.info("Aucune vidéo trouvée. Essayez un autre nom ou effacez la recherche.")
+    with st.expander("Importer les vidéos d’une chaîne YouTube"):
+        channel_controls()
+    ordered=sorted_library_items(filtered,mode)
     if len(ordered)>30:
         pages=(len(ordered)+29)//30
-        page=st.number_input(f"Page sur {pages} · 30 vidéos par page",1,pages,1,step=1)
+        page=st.number_input(f"Page sur {pages} · 30 vidéos par page",1,pages,1,step=1,
+                             key="library_page_"+hashlib.sha256((mode+library_search_text(query)+str(pages)).encode()).hexdigest())
         ordered=ordered[(page-1)*30:page*30]
     for item in ordered:
         with st.container(border=True):
@@ -8936,6 +8987,8 @@ def render_library(library):
                 st.markdown(f'<div class="paper-title">{safe(item.get("title") or "Vidéo YouTube")}</div>'
                             f'<div class="paper-meta">{safe(item.get("channel") or "Chaîne inconnue")}</div>'+library_dates_html(item),
                             unsafe_allow_html=True)
+                if item["id"] in matches:
+                    st.caption("Trouvé dans " + " · ".join(matches[item["id"]]))
                 period=library_period_data(item)
                 if period.get("label"):
                     label=period["label"]+(" · "+period["dates"] if period.get("dates") else "")
