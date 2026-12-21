@@ -446,7 +446,7 @@ def api_subtitles(vid: str) -> tuple[str, str, str]:
             api = YouTubeTranscriptApi(http_client=session)
             tracks = api.list(vid)
             try:
-                track = tracks.find_transcript(["fr", "en", "fr-FR", "en-US", "en-GB"])
+                track = tracks.find_transcript(["fr", "fr-FR", "fr-CA", "en", "en-US", "en-GB"])
             except Exception:
                 track = next(iter(tracks))
             fetched = track.fetch()
@@ -702,7 +702,7 @@ def browser_worker(vid: str) -> dict:
 
         consent = re.compile(r"^(Tout refuser|Reject all|Refuser tout)$", re.I)
         transcript_button = re.compile(r"Afficher la transcription|Show transcript|Voir la transcription", re.I)
-        expand_button = re.compile(r"^(Plus|…plus|…more|Show more|Afficher plus|Afficher la description complète)$", re.I)
+        expand_button = re.compile(r"^(Plus|More|…plus|…more|Show more|Afficher plus|Afficher la description complète)$", re.I)
         buttons = "button, [role='button'], tp-yt-paper-button"
         deadline = time.monotonic() + 50
         last_expand = -100.
@@ -957,6 +957,47 @@ def punctuate_transcript(text, language=""):
     return result if cue.findall(result)==cue.findall(text) else text
 
 
+def ytdlp_french_subtitles(vid):
+    """Lire les pistes françaises JSON3 sans télécharger le flux vidéo."""
+    try:
+        from yt_dlp import YoutubeDL
+        with YoutubeDL(dict(quiet=True,no_warnings=True,skip_download=True,noplaylist=True,
+                            socket_timeout=12,retries=0,extractor_retries=0,
+                            ignore_no_formats_error=True)) as ydl:
+            info=ydl.extract_info(watch_url(vid),download=False) or {}
+            errors=[]
+            for key in ("subtitles","automatic_captions"):
+                tracks=info.get(key) or {}
+                for lang in sorted(tracks,key=lambda k:k not in ("fr","fr-orig")):
+                    if lang.split("-")[0]!="fr":
+                        continue
+                    for fmt in tracks[lang]:
+                        url=fmt.get("url","")
+                        parsed=urlsplit(url)
+                        if (fmt.get("ext")!="json3" or parsed.scheme!="https" or
+                            parsed.hostname not in YOUTUBE_HOSTS):
+                            continue
+                        try:
+                            with ydl.urlopen(url) as response:
+                                data=json.loads(response.read(12000000))
+                            lines=[]
+                            for event in data.get("events",[]):
+                                text="".join(seg.get("utf8","") for seg in event.get("segs",[]))
+                                text=" ".join(html.unescape(text).split())
+                                if text and "tStartMs" in event:
+                                    lines.append(f"[{clock(event['tStartMs']/1000)}] {text}")
+                            if lines:
+                                return "\n".join(lines),"fr","Sous-titres français · yt-dlp"
+                            errors.append("piste vide")
+                        except Exception as exc:
+                            errors.append(type(exc).__name__)
+                        if len(errors)>=3:
+                            return "","","yt-dlp · "+", ".join(errors)
+            return "","","yt-dlp · "+(", ".join(errors) or "aucune piste française JSON3 accessible")
+    except Exception as exc:
+        return "","",f"yt-dlp · {type(exc).__name__}"
+
+
 def enrich_transcript(record: dict, force_browser: bool = False):
     # Selenium est la méthode principale ; l'API reste un secours facultatif.
     data = browser_subtitles(record["id"])
@@ -964,6 +1005,12 @@ def enrich_transcript(record: dict, force_browser: bool = False):
     api_note = ""
     if not found and not force_browser:
         found, lang, api_note = api_subtitles(record["id"])
+        if not found or not (lang or "").lower().startswith("fr"):
+            french,code,note=ytdlp_french_subtitles(record["id"])
+            if french:
+                found,lang,api_note=french,code,note
+            elif not found:
+                api_note=" · ".join(filter(None,[api_note,note]))
         if found:
             data["language"] = lang
     if found:
@@ -6037,7 +6084,8 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
                      f'data-identity-pattern="{safe(identity_pattern)}" data-placeholder="Transcription non disponible.">{timed_transcript_markup(transcript,identity_pattern)}</pre>')
     if not transcript and record.get("transcript_note"):
         note=strip_ocr_diagnostics(record["transcript_note"])
-        if note:transcript_html+=f'<p class="empty">{safe(note)}</p>'
+        if note:
+            transcript_html=transcript_html.replace('<pre id="transcript-editable"',f'<p class="warning">{safe(note)} · Cliquez sur Analyser pour réessayer ou collez le texte ci-dessous et cliquez sur Sauvegarder.</p><pre id="transcript-editable"',1)
     transcript_html+='</div>'
     transcript_html+=(f'<textarea id="transcript-editor" class="transcript-editor" aria-label="Modifier la transcription" '
                       f'data-edit-nonce="{safe(record.get("transcript_edit_nonce",""))}" spellcheck="false" hidden>{safe(transcript)}</textarea>')
