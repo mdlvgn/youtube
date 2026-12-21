@@ -6089,6 +6089,72 @@ INITIAL_VIDEO_IDS = frozenset(('5PExmYEWPf8', 'hUryKk-939o', 'QsYOzIgUcSY', 'OXl
 def can_punctuate(record):
     return record.get("id") in INITIAL_VIDEO_IDS and not record.get("punctuation_done")
 
+WATCH_JS = r"""function watchKey(id){return 'eclaireur.watched.v1.'+id}
+function watchRead(id){
+  try{
+    const s=JSON.parse(window.parent.localStorage.getItem(watchKey(id)));
+    if(s && Array.isArray(s.ranges))return s;
+  }catch(_){}
+  return {ranges:[],duration:0};
+}
+function watchMerge(ranges,a,b){
+  const merged=[];
+  for(const [x,y] of [...ranges,[a,b]].sort((a,b)=>a[0]-b[0])){
+    const last=merged[merged.length-1];
+    if(last && x<=last[1])last[1]=Math.max(last[1],y);
+    else merged.push([x,y]);
+  }
+  return merged;
+}
+function watchClock(n){
+  n=Math.floor(n);
+  return (n>=3600?Math.floor(n/3600)+':':'')+String(Math.floor(n/60)%60).padStart(2,'0')+':'+String(n%60).padStart(2,'0');
+}
+function watchPaint(el,id,s,duration=0){
+  if(!el)return;
+  const total=s.duration||duration;
+  const seen=s.ranges.reduce((n,[x,y])=>n+Math.max(0,Math.min(y,total||y)-x),0);
+  const percent=total?Math.min(100,Math.floor(100*seen/total)):0;
+  let label='';
+  if(seen>=1){
+    label='Vu '+watchClock(seen)+(total?' sur '+watchClock(total)+' · '+percent+' %':'');
+  }else if(id){
+    try{
+      const pos=Number(window.parent.localStorage.getItem('eclaireur.playback.v1.'+id));
+      label=pos>0?'Reprise à '+watchClock(pos):'Aucune lecture enregistrée ici';
+    }catch(_){label='Suivi indisponible';}
+  }
+  if(el.dataset.status===label)return;
+  el.dataset.status=label;
+  el.textContent=label;
+  if(seen>=1 && total && el.hasAttribute('data-watch-id')){
+    const bar=el.ownerDocument.createElement('progress');
+    bar.max=total;bar.value=Math.min(total,seen);
+    bar.setAttribute('aria-label','Part de la vidéo regardée');
+    bar.style.cssText='display:block;width:100%;max-width:320px;height:7px;accent-color:#9daaff;margin:4px 0';
+    el.appendChild(bar);
+  }
+}
+"""
+
+
+def render_watch_progress():
+    import streamlit.components.v1 as components
+    components.html("<script>"+WATCH_JS+"""
+    function renderCards(){
+      try{
+        window.parent.document.querySelectorAll('[data-watch-id]').forEach(el=>{
+          const id=el.dataset.watchId;
+          watchPaint(el,id,watchRead(id),Number(el.dataset.seconds));
+        });
+      }catch(_){}
+    }
+    renderCards();
+    const timer=setInterval(renderCards,1200);
+    window.addEventListener('pagehide',()=>clearInterval(timer),{once:true});
+    </script>""",height=0)
+
+
 def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> str:
     """Tableau de bord client autonome : les liens changent l'heure du même
     lecteur intégré sans relancer Python ni ouvrir un autre onglet."""
@@ -6374,7 +6440,7 @@ a{color:#b4bdff}
 <body class="__PREVIEW_CLASS__" data-video="__VIDEO_ID__" data-analyzed="__ANALYZED_ID__">
 <div class="top">
   <section class="panel player">
-    <div class="head"><h2>Vidéo</h2><span id="now" class="muted" aria-live="polite"></span><a id="open-video" href="__WATCH__" target="_blank" rel="noopener noreferrer" class="muted">Ouvrir sur YouTube ↗</a></div>
+    <div class="head"><h2>Vidéo</h2><span class="muted" id="watch-time"></span><span id="now" class="muted" aria-live="polite"></span><a id="open-video" href="__WATCH__" target="_blank" rel="noopener noreferrer" class="muted">Ouvrir sur YouTube ↗</a></div>
     <div class="video-wrap"><div id="playback-unavailable" hidden><strong>Lecture YouTube indisponible</strong><span>La fiche enregistrée reste consultable.</span><button type="button" class="transcript-btn" id="retry-video">Réessayer la lecture</button></div><div class="video-placeholder">Collez un lien YouTube pour afficher la vidéo.</div><iframe id="youtube-player" src="__EMBED__" title="Lecteur YouTube" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></div>
     <div id="personal-subtitles" class="personal-subtitles" aria-label="Sous-titres personnels" hidden></div>
     <div class="player-actions"><button id="manual-ocr" class="download-txt" type="button" style="border:0;cursor:pointer">OCR à la position actuelle</button><button id="personal-subtitles-toggle" class="transcript-btn" type="button" aria-pressed="false" aria-controls="personal-subtitles" disabled>Mes sous-titres</button><span id="wiki-subject">__WIKI_SUBJECT__</span><span id="manual-ocr-status" class="muted"></span><div id="historical-period">__HISTORICAL_PERIOD__</div></div>
@@ -6430,6 +6496,43 @@ let currentVideoTime=null, lastTimeUpdate=0, sampledPlayerState=null;
 // Une position par vidéo, conservée dans ce navigateur (pas dans le classeur).
 let playbackSampleId='', playbackLoadedAt=0, playbackRequestedStart=0;
 let savedPlaybackId='', savedPlaybackSecond=null;
+__WATCH_JS__
+let watchPrev=null,watchRate=1;
+function watchReset(){
+  watchPrev=null;watchRate=1;
+  watchPaint(document.getElementById('watch-time'),displayedId,watchRead(displayedId));
+}
+function watchSample(info,state){
+  const id=displayedId;
+  if(!id||playbackSampleId!==id||info?.videoData?.video_id && info.videoData.video_id!==id){
+    watchPrev=null;return;
+  }
+  if(Number.isFinite(info?.playbackRate))watchRate=info.playbackRate;
+  const t=info?.currentTime, now=performance.now();
+  if(!Number.isFinite(t)||t<0){
+    if(state!==1)watchPrev=null;
+    return;
+  }
+  const last=watchPrev;
+  watchPrev=state===1?{id,t,now}:null;
+  const s=watchRead(id);
+  let changed=false;
+  if(Number.isFinite(info.duration)&&info.duration>0&&s.duration!==info.duration){
+    s.duration=info.duration;changed=true;
+  }
+  if(last && last.id===id && [0,1,2].includes(state)){
+    const dt=(now-last.now)/1000,delta=t-last.t;
+    if(dt<=5 && delta>0 && delta<=dt*watchRate+0.65){
+      s.ranges=watchMerge(s.ranges,last.t,t);
+      changed=true;
+    }
+  }
+  if(changed){
+    try{window.parent.localStorage.setItem(watchKey(id),JSON.stringify(s));}
+    catch(_){document.getElementById('watch-time').textContent='Suivi indisponible';return;}
+    watchPaint(document.getElementById('watch-time'),id,s);
+  }
+}
 function playbackStorage(){
   try{return window.parent.localStorage;}catch(_){}
   try{return window.localStorage;}catch(_){return null;}
@@ -6588,7 +6691,7 @@ player.addEventListener('load',()=>{
   clearTimeout(retryTime);
   currentVideoTime=null;lastTimeUpdate=0;pausedAtSample=false;sampledPlayerState=null;
   renderPersonalSubtitles();
-  playbackSampleId='';playbackRequestedStart=0;
+  playbackSampleId='';playbackRequestedStart=0;watchReset();
   if(!player.src.startsWith('https://www.youtube.com/'))return;
   try{
     const loaded=new URL(player.src);
@@ -6616,6 +6719,7 @@ window.addEventListener('message',e=>{
     const previousState=sampledPlayerState;
     if(data?.info?.playerState!==undefined){sampledPlayerState=data.info.playerState;pausedAtSample=sampledPlayerState===2;}
     if(data?.event==='onStateChange'&&Number.isFinite(data.info)){sampledPlayerState=data.info;pausedAtSample=sampledPlayerState===2;}
+    watchSample(data?.info,sampledPlayerState);
     if(Number.isFinite(data?.info?.currentTime)&&data.info.currentTime>=0){
       currentVideoTime=data.info.currentTime;lastTimeUpdate=Date.now();rememberPlayback();
     }
@@ -7280,6 +7384,7 @@ window.addEventListener('beforeunload',warnUnsavedTranscript);
 // Aucun accès réseau Python : seul le lecteur intégré est chargé.
 let analyzedId=document.body.dataset.analyzed;
 let displayedId=document.body.dataset.video;
+watchReset();
 if(displayedId&&getSavedPlayback(displayedId)>0){
   player.src=resumeEmbed(displayedId);
   document.getElementById('now').textContent='Reprise à '+resumeTimeLabel(getSavedPlayback(displayedId));
@@ -7316,6 +7421,7 @@ function setPreview(id){
     rememberPlayback();
     playbackSampleId='';
     displayedId=id;
+    watchReset();
     playbackRequestedStart=getSavedPlayback(id);
     currentVideoTime=null;lastTimeUpdate=0;pausedAtSample=false;sampledPlayerState=null;
     playbackUnavailable(false);
@@ -7651,6 +7757,7 @@ window.eclaireurUpdate=function(payload){
               "SEGMENTS": str(segments), "RECENT": recent, "OLDER": older, "RELATED": related_html,
               "RELATED_COUNT": str(len(related)), "KEYWORD_COUNT":str(len(keyword_rows)), "KEYWORDS":keywords_html,
               "OCR_COUNT": str(sum(1 for line in ocr_text.splitlines() if line.strip())), "OCR": ocr_html, "TRANSCRIPT": transcript_html, "DESCRIPTION": description}
+    values["WATCH_JS"]=WATCH_JS
     # Remplacement en une passe : le texte externe ne peut pas devenir un marqueur.
     return re.sub(r"__([A-Z_]+)__", lambda m: values[m.group(1)], template)
 
@@ -9264,6 +9371,7 @@ def render_library(library):
                 if period.get("label"):
                     label=period["label"]+(" · "+period["dates"] if period.get("dates") else "")
                     st.markdown(f'<div class="paper-meta" title="{safe(period.get("source",""))}"><strong>{safe(label)}</strong></div>',unsafe_allow_html=True)
+                st.markdown(f'<div data-watch-id="{safe(item["id"])}" data-seconds="{duration_seconds(item.get("duration"))}" style="color:#bac6ff;font-size:.86rem"></div>',unsafe_allow_html=True)
                 st.caption(library_card_caption(item))
                 completed=analysis_completion_label(item)
                 if completed:st.caption(completed)
@@ -9286,6 +9394,8 @@ def render_library(library):
                         st.session_state.current["saved_at"] = ""
                     st.rerun()
 
+
+    render_watch_progress()
 
 def restore_playback_video():
     """Un rafraîchissement du navigateur crée parfois une nouvelle session Streamlit."""
