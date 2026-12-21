@@ -59,6 +59,99 @@ LIBRARY_XLSX = DB.with_name("eclaireur_bibliotheque.xlsx")
 def excel_lock():
     return threading.RLock()
 LIBRARY_EXPORT_LOCK = excel_lock()
+
+@st.cache_resource(show_spinner=False)
+def github_state():
+    return {"target":None,"base":None,"error":"","checked":False,"pending":None}
+
+GH_STATE=github_state()
+GH_TOKEN=""
+
+def git_excel_id(content):
+    # Identifiant de fichier attendu par l'API Contents de GitHub.
+    return hashlib.sha1(b"blob "+str(len(content)).encode()+b"\0"+content).hexdigest()
+
+
+def configure_excel_backup():
+    global GH_TOKEN
+    with LIBRARY_EXPORT_LOCK:
+        try:
+            cfg=st.secrets.get("github",{})
+        except Exception:
+            cfg={}
+        if not cfg:
+            return
+        repo=str(cfg.get("repo","")).strip()
+        branch=str(cfg.get("branch","main")).strip()
+        token=str(cfg.get("token","")).strip()
+        if not token or not branch or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+",repo):
+            GH_STATE["error"]="Configuration GitHub incomplète. Vérifiez repo, branch et token."
+            return
+        target=(repo,branch)
+        if GH_STATE["target"]!=target:
+            GH_STATE.update(target=target,base=None,error="",checked=False,pending=None)
+            if LIBRARY_XLSX.exists():
+                GH_STATE["base"]=git_excel_id(LIBRARY_XLSX.read_bytes())
+        GH_TOKEN=token
+        if not GH_STATE["checked"] and LIBRARY_XLSX.exists():
+            sync_excel_backup()
+
+
+def sync_excel_backup():
+    with LIBRARY_EXPORT_LOCK:
+        state=GH_STATE
+        if not GH_TOKEN or not state["target"]:
+            return
+        repo,branch=state["target"]
+        url=f"https://api.github.com/repos/{repo}/contents/eclaireur_bibliotheque.xlsx"
+        headers={"Authorization":"Bearer "+GH_TOKEN,"Accept":"application/vnd.github+json",
+                 "Cache-Control":"no-cache"}
+        state["checked"]=True
+        try:
+            raw=LIBRARY_XLSX.read_bytes()
+            current=git_excel_id(raw)
+            response=requests.get(url,params={"ref":branch},headers=headers,
+                                  timeout=(5,20),allow_redirects=False)
+            if response.status_code!=200:
+                state["error"]=f"Lecture GitHub impossible (HTTP {response.status_code}). Vérifiez le dépôt, la branche, le fichier et les droits."
+                return
+            remote=response.json().get("sha")
+            if not remote:
+                state["error"]="Version GitHub illisible. Envoi interrompu."
+                return
+            if remote!=current:
+                if remote not in (state["base"],state["pending"]):
+                    state["error"]="Conflit de versions. GitHub a un classeur différent. Envoi bloqué pour préserver le fichier distant. Vérifiez la branche et le classeur du dépôt avant tout redémarrage."
+                    return
+                state["base"]=remote
+                state["pending"]=current
+                payload={"message":"Éclaireur · Mise à jour de la bibliothèque","branch":branch,
+                         "sha":remote,"content":base64.b64encode(raw).decode("ascii")}
+                response=requests.put(url,headers=headers,json=payload,timeout=(6,60),allow_redirects=False)
+                if response.status_code!=200:
+                    state["error"]=f"Écriture GitHub refusée (HTTP {response.status_code}). Vérifiez les droits et la protection de la branche."
+                    return
+                if response.json()["content"]["sha"]!=current:
+                    state["error"]="Version enregistrée non confirmée par GitHub."
+                    return
+            state.update(base=current,pending=None,error="")
+        except Exception:
+            state["error"]="Sauvegarde GitHub non confirmée. Vérifiez la connexion puis réessayez."
+
+
+@st.fragment(run_every=10.0)
+def github_indicator():
+    if GH_STATE["error"]:
+        st.warning("GitHub non synchronisé. "+GH_STATE["error"])
+        if GH_TOKEN and st.button("Réessayer la synchronisation GitHub"):
+            sync_excel_backup()
+            st.rerun()
+    elif GH_TOKEN and GH_STATE["checked"]:
+        st.caption("🟢 Dernière sauvegarde Excel confirmée sur GitHub")
+    else:
+        st.caption("Sauvegarde Excel locale uniquement · GitHub non configuré")
+
+
 ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com",
                  "music.youtube.com", "youtu.be", "www.youtu.be",
@@ -123,9 +216,10 @@ hr {border-color:var(--edge)!important;}
 .section b{font-size:1.2rem;letter-spacing:-.025em;}
 .count{padding:2px 9px;border-radius:20px;background:#242d44;color:#c3cbff;font-size:.8rem;}
 .paper-title{font-size:1.02rem;line-height:1.5;font-weight:650;color:var(--ink);margin:0 0 6px;}
-.library-dates{display:flex;flex-wrap:wrap;gap:6px 26px;margin:6px 0 8px;line-height:1.35}
-.library-dates span{font-size:.82rem;color:var(--muted)}
-.library-dates strong{display:block;color:#dce1ff;font-size:.94rem;font-weight:600}
+.library-dates{display:grid;grid-template-columns:fit-content(52%) minmax(0,1fr);gap:4px 14px;margin:7px 0 9px;line-height:1.4;align-items:baseline}
+.library-dates span{font-size:.84rem;color:var(--muted);font-weight:400}
+.library-dates .value{color:#dce1ff;font-variant-numeric:tabular-nums}
+.library-dates strong.value{font-size:.92rem;font-weight:700}
 .paper-meta{font-size:.87rem;color:var(--muted);line-height:1.5;}
 .video-title{font-size:clamp(1rem,1.65vw,1.35rem);line-height:1.2;font-weight:730;color:var(--ink);margin:0;}
 .compact-meta{font-size:.77rem;line-height:1.4;color:var(--muted);margin-top:3px;}
@@ -2115,6 +2209,7 @@ def ensure_dictionary_sheet():
                 if workbook_file_stamp(LIBRARY_XLSX)!=stamp:
                     raise ValueError("Le classeur a changé pendant la migration. Réessayez.")
                 os.replace(tmp,LIBRARY_XLSX)
+                sync_excel_backup()
             finally:Path(tmp).unlink(missing_ok=True)
         finally:wb.close()
 
@@ -3015,6 +3110,8 @@ def export_library_excel(records, destination=None):
         if workbook_file_stamp(destination)!=original_stamp:
             raise ValueError("Le classeur a changé pendant l'enregistrement. Réessayez.")
         os.replace(tmp,destination)
+        if destination.resolve()==LIBRARY_XLSX.resolve():
+            sync_excel_backup()
     finally:
         wb.close()
         Path(tmp).unlink(missing_ok=True)
@@ -5599,11 +5696,21 @@ def library_date_label(value):
     return date_label(value) if value else "Non renseignée"
 
 
+def duration_seconds(value):
+    try:
+        return max(0,int(float(value or 0)))
+    except (TypeError,ValueError,OverflowError):
+        return 0
+
+
 def library_dates_html(record):
     video,upload=library_dates(record)
+    seconds=duration_seconds(record.get("duration"))
+    duration=clock(seconds) if seconds else "Non renseignée"
     return ('<div class="library-dates">'
-            f'<span>Date de la vidéo <strong>{safe(library_date_label(video))}</strong></span>'
-            f'<span>Mise en ligne YouTube <strong>{safe(library_date_label(upload))}</strong></span></div>')
+            f'<span>Date de la vidéo</span><strong class="value">{safe(library_date_label(video))}</strong>'
+            f'<span>Mise en ligne YouTube</span><span class="value">{safe(library_date_label(upload))}</span>'
+            f'<span>Durée</span><span class="value">{duration}</span></div>')
 
 
 def metadata_form(record,period):
@@ -8667,18 +8774,34 @@ def find_youtube_channels(query):
     return found
 
 
-def channel_catalog(channel_id):
+def channel_video_allowed(row, min_minutes=0):
+    for key in ("url","webpage_url","original_url"):
+        if "/shorts/" in str(row.get(key) or "").lower():
+            return False
+    title=unicodedata.normalize("NFKD",row.get("title") or "").casefold()
+    title="".join(ch for ch in title if not unicodedata.combining(ch)).replace("_"," ")
+    if re.search(r"\b(?:shorts?|youtubeshorts|extraits?|excerpts?|teasers?|trailers?|bandes?[\s–—-]+annonces?|best[ -]+of|highlights?|sneak[ -]+peek)\b|(?:^|[#|:(\[–—-])\s*(?:official\s+)?clips?\b|\bclips?\s*$",title):
+        return False
+    if min_minutes:
+        try:
+            return float(row.get("duration") or 0)>=min_minutes*60
+        except (ValueError,TypeError):
+            return False
+    return True
+
+
+def channel_catalog(channel_id,min_minutes=0):
     from yt_dlp import YoutubeDL
-    # La playlist des mises en ligne inclut les formats courts et les rediffusions.
-    playlist = "UU" + channel_id[2:]
-    url = "https://www.youtube.com/playlist?list=" + playlist
+    if not CHANNEL_ID_RE.fullmatch(channel_id):
+        raise ValueError("Identifiant de chaîne invalide.")
+    url = f"https://www.youtube.com/channel/{channel_id}/videos"
     opts = dict(extract_flat=True, skip_download=True, quiet=True,
                 socket_timeout=20, retries=2, extractor_retries=2,
                 ignoreerrors=False, lazy_playlist=True)
     videos = {}
     with YoutubeDL(opts) as ydl:
         data = ydl.extract_info(url, download=False)
-        if data.get("id") != playlist or data.get("channel_id") not in (None,"",channel_id):
+        if (data.get("channel_id") or data.get("id")) != channel_id:
             raise ValueError("La chaîne ne correspond pas.")
         for row in data["entries"]:
             if not row or row.get("channel_id") not in (None,"",channel_id):
@@ -8689,26 +8812,29 @@ def channel_catalog(channel_id):
                 continue
             if row.get("availability") in ("private","premium_only","subscriber_only","needs_auth"):
                 continue
-            videos[vid] = title
-    if not videos:
-        raise ValueError("Catalogue vide.")
+            if channel_video_allowed(row,min_minutes):
+                videos[vid] = (title,duration_seconds(row.get("duration")))
     return videos
 
 
 def merge_channel(videos,channel_name):
     with LIBRARY_EXPORT_LOCK:
         library = load_library()
-        known = {r["id"] for r in library}
+        known = {r["id"]:r for r in library}
+        updated = False
         added = []
         stamp = datetime.now().isoformat(timespec="microseconds")
-        for vid,title in videos.items():
+        for vid,(title,duration) in videos.items():
             if vid in known:
+                if duration and not duration_seconds(known[vid].get("duration")):
+                    known[vid]["duration"]=duration
+                    updated=True
                 continue
             record = new_record(vid)
-            record.update(title=title,channel=channel_name,
+            record.update(title=title,channel=channel_name,duration=duration,
                           discovery_pending_analysis=True,saved_at=stamp)
             added.append(record)
-        if added:
+        if added or updated:
             export_library_excel(added + library)
         return len(added)
 
@@ -8737,29 +8863,28 @@ def channel_controls():
                 format_func=lambda k:choices[k][0]+" · "+(choices[k][1] or k))
             name=choices[cid][0]
             st.markdown(f"[Vérifier la chaîne sur YouTube](https://www.youtube.com/channel/{cid})")
-            st.caption("Ajoute les vidéos publiques accessibles, y compris les Shorts et les extraits. Les fiches existantes restent intactes. L’analyse se lance séparément.")
+            st.caption("Import depuis l’onglet Vidéos, hors Shorts et extraits repérés dans les titres. Seules les durées manquantes sont complétées sur les fiches existantes.")
+            min_minutes=st.number_input("Durée minimale en minutes",min_value=0,max_value=600,value=0,step=1,
+                help="0 désactive le seuil. Pour limiter les extraits sans mention dans le titre, choisissez par exemple 15 minutes. Avec un seuil actif, les durées inconnues sont exclues.")
             if st.button("Récupérer tout",type="primary",disabled=bool(state.get("analysis_job") or state.get("excel_pending"))):
                 state.pop("channel_notice",None)
                 try:
                     with st.spinner("Lecture du catalogue YouTube…"):
-                        videos=channel_catalog(cid)
+                        videos=channel_catalog(cid,min_minutes)
                 except Exception as exc:
                     st.error(f"Catalogue indisponible ou vide ({type(exc).__name__}). Aucun ajout.")
                 else:
                     try:
                         with st.spinner("Enregistrement dans Excel…"):
-                            count=merge_channel(videos,name)
+                            count=merge_channel(videos,name) if videos else 0
                     except Exception as exc:
                         st.error(f"Enregistrement impossible ({type(exc).__name__}). Réessayez après avoir vérifié le classeur.")
                     else:
-                        state["channel_notice"]=(cid,f"{name} · {len(videos)} vidéos trouvées · {count} ajoutées · {len(videos)-count} déjà présentes.")
+                        state["channel_notice"]=(cid,f"{name} · {len(videos)} vidéos retenues · {count} ajoutées · {len(videos)-count} déjà présentes.")
                         st.rerun()
             notice=state.get("channel_notice")
             if notice and notice[0]==cid:
                 st.success(notice[1])
-        st.download_button("Télécharger la bibliothèque Excel",LIBRARY_XLSX.read_bytes(),
-                           file_name=LIBRARY_XLSX.name,
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 def render_library(library):
@@ -8836,6 +8961,7 @@ def sync_playback_video(vid):
 
 
 def main():
+    configure_excel_backup()
     restore_playback_video()
     st.session_state.setdefault("current", None)
     st.session_state.setdefault("revision", 0)
@@ -8861,6 +8987,7 @@ def main():
     except Exception as exc:
         st.error(f"Bibliothèque Excel indisponible. Fermez Excel et vérifiez le dossier du script. {exc}")
         return
+    github_indicator()
     pending_save=st.session_state.get("excel_pending")
     if pending_save:
         st.warning("Fiche non enregistrée. Fermez Excel et réessayez avant de poursuivre.")
