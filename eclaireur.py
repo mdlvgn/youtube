@@ -8977,6 +8977,45 @@ def library_search_text(text):
     return re.sub(r"[\W_]+"," ",text).strip()
 
 
+@lru_cache(maxsize=2048)
+def searchable_dates(value):
+    if not value:
+        return ()
+    variants=[date_label(value),value]
+    parts=value.split("-")
+    if len(parts)>=2:
+        variants.append(parts[1]+"/"+parts[0])
+    if len(parts)==3:
+        variants.extend(("/".join(reversed(parts)),str(int(parts[2]))+"/"+str(int(parts[1]))+"/"+parts[0],
+                         parts[2]+" "+date_label(value).split(" ",1)[1]))
+    return tuple(library_search_text(v) for v in variants)
+
+
+def library_query_terms(query):
+    # Une date complète doit correspondre à un même champ.
+    months="|".join(normalized(m) for m in MONTHS_FR)
+    date_pattern=re.compile(rf"(?<!\w)(?:\d{{4}}[-/.]\d{{1,2}}[-/.]\d{{1,2}}|\d{{1,2}}[-/.]\d{{1,2}}[-/.]\d{{4}}|(?:\d{{1,2}}\s+)?(?:{months})\s+\d{{4}})(?!\w)")
+    terms=[]
+    for i,piece in enumerate(query.split('"') if query.count('"')%2==0 else [query]):
+        if i%2:
+            terms.append(library_search_text(piece))
+            continue
+        piece=normalized(piece)
+        start=0
+        for match in date_pattern.finditer(piece):
+            terms.extend(library_search_text(piece[start:match.start()]).split())
+            term=match.group()
+            if re.fullmatch(r"[0-9./-]+",term):
+                a,b,c=re.split(r"[./-]",term)
+                if len(a)==4:
+                    a,c=c,a
+                term=f"{int(a):02d}/{int(b):02d}/{c}"
+            terms.append(library_search_text(term))
+            start=match.end()
+        terms.extend(library_search_text(piece[start:]).split())
+    return sorted(set(terms)-{""})
+
+
 def library_matches(record,needle,whole=False):
     def contains(text):
         return (" "+needle+" ") in (" "+text+" ") if whole else needle in text
@@ -8991,6 +9030,11 @@ def library_matches(record,needle,whole=False):
     def name(p):
         return str((p.get("name") if isinstance(p,dict) else p) or "")
     hits=[]
+    if contains(library_search_text(record.get("channel") or "")):
+        hits.append("Chaîne")
+    for label,value in zip(("Date de la vidéo","Mise en ligne YouTube"),library_dates(record)):
+        if any(contains(v) for v in searchable_dates(value)):
+            hits.append(label)
     if contains(library_search_text(record.get("title") or "")):
         hits.append("Titre")
     if any(contains(part) for part in
@@ -9009,13 +9053,7 @@ def library_search_text_names(names):
 
 def filter_library(library,query):
     query=query.translate(str.maketrans('«»“”','""""'))
-    pieces=query.split('"') if query.count('"')%2==0 else [query]
-    terms=[]
-    for i,piece in enumerate(pieces):
-        cleaned=library_search_text(piece)
-        if cleaned:
-            terms.extend([cleaned] if i%2 else cleaned.split())
-    terms=sorted(set(terms))
+    terms=library_query_terms(query)
     if not terms:
         return library,{}
     matches={}
@@ -9046,8 +9084,8 @@ def render_library(library):
     if not library:
         st.info("Aucune vidéo enregistrée pour le moment.")
     query=st.text_input("Rechercher dans ma bibliothèque",
-        placeholder="Titre, personne ou passage de transcription…",key="library_query",
-        help="Tapez roi reine pour trouver les deux mots, même dans des champs différents. Utilisez « Louis XIV » pour une expression exacte. Accents et majuscules ignorés.")
+        placeholder="Titre, chaîne, date, personne ou transcription…",key="library_query",
+        help="Combinez une chaîne, une date et des mots, par exemple Free Documentary 2025. Les dates de la vidéo et de mise en ligne sont recherchées (12 janvier 2025 ou 12/01/2025). Utilisez « Louis XIV » pour une expression exacte. Accents et majuscules ignorés.")
     filtered,matches=filter_library(library,query)
     if library_search_text(query):
         if filtered:
