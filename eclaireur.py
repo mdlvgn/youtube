@@ -85,7 +85,17 @@ CSS = """
 [data-testid="stMainBlockContainer"] {padding-top:0.65rem!important;}
 [data-testid="stVerticalBlock"] {gap:0.4rem;}
 [data-testid="stHorizontalBlock"] {gap:0.65rem;}
-[data-testid="stHeader"] {height:0.6rem!important;}
+[data-testid="stHeader"] {
+    display: none !important;
+}
+
+[data-testid="stMainBlockContainer"] {
+    padding-top: 1.5rem !important;
+}
+
+.block-container {
+    padding-top: 1.5rem !important;
+}
 h1,h2,h3,h4,p,label,[data-testid="stMarkdownContainer"] {color:var(--ink);}
 h1,h2,h3 {letter-spacing:-.035em;}
 h1 {font-size:clamp(2rem,4vw,3rem)!important;margin:0;}
