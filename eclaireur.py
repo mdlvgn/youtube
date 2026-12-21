@@ -250,6 +250,9 @@ hr {border-color:var(--edge)!important;}
 .library-dates span{font-size:.84rem;color:var(--muted);font-weight:400}
 .library-dates .value{color:#dce1ff;font-variant-numeric:tabular-nums}
 .library-dates strong.value{font-size:.92rem;font-weight:700}
+.watch-line[data-watch-id]{display:block;clear:both;line-height:1.55;min-height:1.55em;margin:4px 0;color:#bac6ff;font-size:.86rem}
+.watch-line[data-watch-id]::before{content:attr(data-status)}
+.watch-line[data-bar="yes"]::after{content:"";display:block;width:100%;max-width:320px;height:6px;border-radius:4px;margin:4px 0;background:linear-gradient(to right,#9daaff var(--watched),#35445a var(--watched))}
 .paper-meta{font-size:.87rem;color:var(--muted);line-height:1.5;}
 .video-title{font-size:clamp(1rem,1.65vw,1.35rem);line-height:1.2;font-weight:730;color:var(--ink);margin:0;}
 .compact-meta{font-size:.77rem;line-height:1.4;color:var(--muted);margin-top:3px;}
@@ -6099,7 +6102,14 @@ INITIAL_VIDEO_IDS = frozenset(('5PExmYEWPf8', 'hUryKk-939o', 'QsYOzIgUcSY', 'OXl
 def can_punctuate(record):
     return record.get("id") in INITIAL_VIDEO_IDS and not record.get("punctuation_done")
 
-WATCH_JS = r"""function watchKey(id){return 'eclaireur.watched.v1.'+id}
+ALREADY_SEEN = frozenset({
+    "OXljY-MSxIE",  # Diane de Poitiers
+    "1Xy9vCibtpQ",  # Marie de Roumanie
+    "4r6vzcWrH_k",  # Catherine de Médicis
+    "pv2QcFldeJY",  # Amazonie, ARTE
+    "QsYOzIgUcSY",  # François Ier
+})
+WATCH_JS = "const alreadySeen=new Set("+json.dumps(sorted(ALREADY_SEEN))+");\n"+r"""function watchKey(id){return 'eclaireur.watched.v1.'+id}
 function watchRead(id){
   try{
     const s=JSON.parse(window.parent.localStorage.getItem(watchKey(id)));
@@ -6120,10 +6130,22 @@ function watchClock(n){
   n=Math.floor(n);
   return (n>=3600?Math.floor(n/3600)+':':'')+String(Math.floor(n/60)%60).padStart(2,'0')+':'+String(n%60).padStart(2,'0');
 }
+function manualSeen(id){
+  try{
+    const flag=window.parent.localStorage.getItem('eclaireur.done.v1.'+id);
+    if(flag!==null)return flag==='1';
+  }catch(_){}
+  return alreadySeen.has(id);
+}
+function watchStats(id,s,duration=0){
+  const total=s.duration||duration;
+  // Les plages sont déjà fusionnées par watchMerge.
+  const seen=s.ranges.reduce((n,[x,y])=>n+Math.max(0,Math.min(y,total||y)-x),0);
+  return {total,seen,done:manualSeen(id)};
+}
 function watchPaint(el,id,s,duration=0){
   if(!el)return;
-  const total=s.duration||duration;
-  const seen=s.ranges.reduce((n,[x,y])=>n+Math.max(0,Math.min(y,total||y)-x),0);
+  const {total,seen,done}=watchStats(id,s,duration);
   const percent=total?Math.min(100,Math.floor(100*seen/total)):0;
   let label='';
   if(seen>=1){
@@ -6134,16 +6156,17 @@ function watchPaint(el,id,s,duration=0){
       label=pos>0?'Reprise à '+watchClock(pos):'Aucune lecture enregistrée ici';
     }catch(_){label='Suivi indisponible';}
   }
+
+  if(done){
+    if(seen<1)label='';
+    label='✓ Déjà vu'+(label?' · '+label:'');
+  }
+  if(!el.hasAttribute('data-watch-id')){el.textContent=label;return;}
   if(el.dataset.status===label)return;
   el.dataset.status=label;
-  el.textContent=label;
-  if(seen>=1 && total && el.hasAttribute('data-watch-id')){
-    const bar=el.ownerDocument.createElement('progress');
-    bar.max=total;bar.value=Math.min(total,seen);
-    bar.setAttribute('aria-label','Part de la vidéo regardée');
-    bar.style.cssText='display:block;width:100%;max-width:320px;height:7px;accent-color:#9daaff;margin:4px 0';
-    el.appendChild(bar);
-  }
+  el.setAttribute('aria-label',label);
+  el.style.setProperty('--watched',percent+'%');
+  el.dataset.bar=(seen>=1&&total>0)?'yes':'no';
 }
 """
 
@@ -6153,7 +6176,7 @@ def render_watch_progress():
     components.html("<script>"+WATCH_JS+"""
     function renderCards(){
       try{
-        window.parent.document.querySelectorAll('[data-watch-id]').forEach(el=>{
+        window.parent.document.querySelectorAll('.watch-line[data-watch-id]').forEach(el=>{
           const id=el.dataset.watchId;
           watchPaint(el,id,watchRead(id),Number(el.dataset.seconds));
         });
@@ -6397,6 +6420,9 @@ ol.people-list{margin:0;padding:0 0 0 27px;list-style-type:decimal;list-style-po
 .keyword-list{display:flex;flex-wrap:wrap;gap:8px;padding:7px 0}.keyword{border:1px solid #39465f;border-radius:20px;padding:6px 12px;background:#202b3d;color:#dce1ff;font-size:13px;text-decoration:none}.keyword:hover{border-color:#9daaff;color:white}
 a{color:#b4bdff}
 .bottom{display:flex;flex-direction:column;padding:8px 12px}
+.seen-toggle{display:inline-flex;margin-left:auto;align-items:center;gap:8px;white-space:nowrap;cursor:pointer;font:600 13px system-ui;color:#bac6ff;min-height:32px;padding:3px 4px}
+.seen-toggle input{width:18px;height:18px;margin:0;accent-color:#9daaff;cursor:pointer}
+body.is-preview .seen-toggle{display:none}
 .tabs{display:flex;flex-wrap:wrap;gap:2px 4px;overflow:visible;border-bottom:1px solid #2b384a;flex-shrink:0}
 .tab{border:0;background:transparent;color:#a2afc3;white-space:nowrap;padding:8px 9px;font-size:13px;font-weight:600;cursor:pointer;border-bottom:2px solid transparent}
 .tab[aria-selected="true"]{color:#c3cbff;border-color:#9daaff}
@@ -6469,6 +6495,7 @@ a{color:#b4bdff}
     <button class="tab" id="tab-transcript" role="tab" aria-selected="false" aria-controls="transcript" data-panel="transcript">Transcription<span class="tab-count"> · __SEGMENTS__</span></button>
     <button class="tab" id="tab-ocr" role="tab" aria-selected="false" aria-controls="ocr" data-panel="ocr">Transcription OCR<span class="tab-count"> · __OCR_COUNT__</span></button>
     <button class="tab" id="tab-description" role="tab" aria-selected="false" aria-controls="description" data-panel="description">Description</button>
+    <label class="seen-toggle">Déjà vu<input type="checkbox" id="mark-seen"></label>
   </div>
   <div class="preview-message">Cliquez sur Analyser pour récupérer les informations de cette vidéo.</div>
   <div id="people" role="tabpanel" aria-labelledby="tab-people" class="tabpanel">__PEOPLE__</div>
@@ -7396,6 +7423,22 @@ window.addEventListener('beforeunload',warnUnsavedTranscript);
 // Aucun accès réseau Python : seul le lecteur intégré est chargé.
 let analyzedId=document.body.dataset.analyzed;
 let displayedId=document.body.dataset.video;
+const seenBox=document.getElementById('mark-seen');
+function syncSeenBox(){
+  seenBox.disabled=!displayedId||displayedId!==analyzedId;
+  seenBox.checked=!seenBox.disabled&&manualSeen(displayedId);
+}
+seenBox.addEventListener('change',()=>{
+  if(!displayedId||displayedId!==analyzedId)return;
+  try{
+    window.parent.localStorage.setItem('eclaireur.done.v1.'+displayedId,seenBox.checked?'1':'0');
+    watchPaint(document.getElementById('watch-time'),displayedId,watchRead(displayedId));
+  }catch(_){
+    syncSeenBox();
+    document.getElementById('now').textContent='Enregistrement indisponible';
+  }
+});
+syncSeenBox();
 watchReset();
 if(displayedId&&getSavedPlayback(displayedId)>0){
   player.src=resumeEmbed(displayedId);
@@ -7441,6 +7484,7 @@ function setPreview(id){
     document.getElementById('now').textContent='';
     fitVideo();
   }
+  syncSeenBox();
   refreshPersonalSubtitleSource();
   syncTranscriptPosition();
   syncOcrPosition();
@@ -9041,21 +9085,25 @@ WATCH_SORTS=("Aucune lecture enregistrée en premier","Reprise croissante • vi
 def library_positions(library):
     import streamlit.components.v1 as components
     ids=sorted({str(item["id"]) for item in library})
+    durations={str(x["id"]):duration_seconds(x.get("duration")) for x in library}
+    lengths=json.dumps([durations[k] for k in ids])
     encoded=json.dumps(ids,ensure_ascii=True).replace("<",r"\u003c")
     key="watch_signal_"+hashlib.sha256(encoded.encode()).hexdigest()[:16]
     st.markdown(f"<style>.st-key-{key}{{position:absolute!important;width:1px!important;height:1px!important;opacity:0;pointer-events:none;overflow:hidden}}</style>",unsafe_allow_html=True)
     raw=st.text_input("Positions de lecture locales",key=key,label_visibility="collapsed")
-    components.html("<script>"+WATCH_JS+"\nconst ids="+encoded+";const key="+json.dumps(key)+""";
+    components.html("<script>"+WATCH_JS+"\nconst ids="+encoded+";const lengths="+lengths+";const key="+json.dumps(key)+""";
     function syncPositions(){
       const host=window.parent;
       const input=host.document.querySelector('.st-key-'+key+' input');
       if(!input)return;
       let value;
       try{
-        value=JSON.stringify(ids.map(id=>{
+        value=JSON.stringify(ids.map((id,index)=>{
+          const {seen,done}=watchStats(id,watchRead(id),lengths[index]);
+          if(done)return -1;
           const resume=Math.floor(Number(host.localStorage.getItem('eclaireur.playback.v1.'+id)));
           if(Number.isFinite(resume)&&resume>0)return resume;
-          const seen=watchRead(id).ranges.reduce((n,[x,y])=>n+Math.max(0,y-x),0);
+
           return Math.floor(seen);
         }));
       }catch(_){value='unavailable';}
@@ -9073,7 +9121,7 @@ def library_positions(library):
     if not raw:return None
     try:
         values=json.loads(raw)
-        if isinstance(values,list) and len(values)==len(ids) and all(type(v) is int and v>=0 for v in values):
+        if isinstance(values,list) and len(values)==len(ids) and all(type(v) is int and v>=-1 for v in values):
             return dict(zip(ids,values))
     except ValueError:
         pass
@@ -9081,11 +9129,18 @@ def library_positions(library):
     return {}
 
 
+def is_seen(vid,positions):
+    if positions is not None and vid in positions:
+        return positions[vid]==-1
+    return vid in ALREADY_SEEN
+
+
 def sorted_library_items(library,mode,positions=None):
     # La date saved_at est celle de modification réelle de la fiche.
     items=sorted(library,key=lambda r:str(r.get("saved_at") or r.get("analysis_finished_at") or ""),reverse=True)
-    if mode in WATCH_SORTS and positions:
+    if mode in WATCH_SORTS and positions is not None:
         def playback_order(row):
+            if is_seen(row["id"],positions):return (2,0)
             seconds=positions.get(str(row["id"]),0)
             return (seconds>0,seconds) if mode==WATCH_SORTS[0] else (seconds==0,seconds)
         return sorted(items,key=playback_order)
@@ -9368,8 +9423,13 @@ def library_search_text_names(names):
     return tuple(library_search_text(n) for n in names)
 
 
-def filter_library(library,query):
+seen_pattern=r'(?<!\w)[dD][eé]j[aà]\s+vu(?!\w)'
+
+def filter_library(library,query,positions=None):
     query=query.translate(str.maketrans('«»“”','""""'))
+    if re.search(seen_pattern,query,re.I):
+        library=[r for r in library if is_seen(r["id"],positions)]
+        query=re.sub(seen_pattern," ",query,flags=re.I).replace('" "',' ')
     terms=library_query_terms(query)
     if not terms:
         return library,{}
@@ -9401,9 +9461,15 @@ def render_library(library):
     if not library:
         st.info("Aucune vidéo enregistrée pour le moment.")
     query=st.text_input("Rechercher dans ma bibliothèque",
-        placeholder="Titre, chaîne, date, personne ou transcription…",key="library_query",
+        placeholder="Titre, chaîne, date, personne, transcription ou « déjà vu »…",key="library_query",
         help="Combinez une chaîne, une date et des mots, par exemple Free Documentary 2025. Les dates de la vidéo et de mise en ligne sont recherchées (12 janvier 2025 ou 12/01/2025). Utilisez « Louis XIV » pour une expression exacte. Accents et majuscules ignorés.")
-    filtered,matches=filter_library(library,query)
+    positions=None
+    if library and (mode in WATCH_SORTS or re.search(seen_pattern,query,re.I)):
+        positions=library_positions(library)
+        if positions is None:
+            st.caption("Chargement des positions de lecture de ce navigateur…")
+            return
+    filtered,matches=filter_library(library,query,positions)
     if library_search_text(query):
         if filtered:
             st.caption(f"{len(filtered)} résultat(s) sur {len(library)} vidéos")
@@ -9411,12 +9477,6 @@ def render_library(library):
             st.info("Aucune vidéo trouvée. Essayez un autre nom ou effacez la recherche.")
     with st.expander("Importer les vidéos d’une chaîne YouTube"):
         channel_controls()
-    positions=None
-    if mode in WATCH_SORTS and filtered:
-        positions=library_positions(library)
-        if positions is None:
-            st.caption("Chargement des positions de lecture de ce navigateur…")
-            return
     ordered=sorted_library_items(filtered,mode,positions)
     if len(ordered)>30:
         pages=(len(ordered)+29)//30
@@ -9438,7 +9498,7 @@ def render_library(library):
                 if period.get("label"):
                     label=period["label"]+(" · "+period["dates"] if period.get("dates") else "")
                     st.markdown(f'<div class="paper-meta" title="{safe(period.get("source",""))}"><strong>{safe(label)}</strong></div>',unsafe_allow_html=True)
-                st.markdown(f'<div data-watch-id="{safe(item["id"])}" data-seconds="{duration_seconds(item.get("duration"))}" style="color:#bac6ff;font-size:.86rem"></div>',unsafe_allow_html=True)
+                st.markdown(f'<div class="watch-line" role="status" data-watch-id="{safe(item["id"])}" data-seconds="{duration_seconds(item.get("duration"))}" style="color:#bac6ff;font-size:.86rem"></div>',unsafe_allow_html=True)
                 st.caption(library_card_caption(item))
                 completed=analysis_completion_label(item)
                 if completed:st.caption(completed)
