@@ -148,7 +148,11 @@ def sync_excel_backup(startup=False):
 
 
 @st.fragment(run_every=5.0)
-def github_indicator():
+def github_indicator(show_brand=False):
+    if show_brand:
+        slot=st.empty()
+        logo='<span class="brand-icon">◈</span> Éclaireur'
+        slot.markdown(f'<div class="brand">{logo}</div>', unsafe_allow_html=True)
     s=GH_STATE
     if not LIBRARY_EXPORT_LOCK.acquire(blocking=False):
         st.caption("Enregistrement en cours…")
@@ -161,7 +165,11 @@ def github_indicator():
         if s.get("error"):
             st.warning("GitHub non confirmé · "+s["error"])
         elif local and s.get("verified")==local:
-            st.caption(f"🟢 GitHub · {s['count']} vidéos vérifiées sur main · {s['verified_time']} · {local[:8]}")
+            info=f"🟢 GitHub · {s['count']} vidéos vérifiées sur main · {s['verified_time']} · {local[:8]}"
+            if show_brand:
+                slot.markdown(f'<div class="brand">{logo}<span class="gh-note">{safe(info)}</span></div>', unsafe_allow_html=True)
+            else:
+                st.caption(info)
         else:
             st.warning("Copie locale non confirmée sur GitHub. Ne redémarrez pas.")
         if s.get("token") and (s.get("error") or not local or local!=s.get("verified")):
@@ -227,6 +235,8 @@ button[kind="primary"] *,[data-testid="stFormSubmitButton"] button * {color:#111
 [data-testid="stExpander"] summary {color:var(--ink)!important;}
 hr {border-color:var(--edge)!important;}
 .brand{display:flex;align-items:center;gap:12px;font-size:1.28rem;font-weight:750;letter-spacing:-.04em}
+.gh-note{margin-left:18px;font-size:.84rem;letter-spacing:normal;font-weight:400;color:#a2afc3;line-height:1.35}
+@media(max-width:950px){.brand{flex-wrap:wrap;row-gap:2px}.gh-note{margin-left:0;font-size:.75rem}}
 .brand-icon{display:inline-grid;place-items:center;width:32px;height:32px;color:#0d121b;
   background:#a6b0ff;border-radius:12px;font-size:1.5rem;}
 .hero {padding:1rem 0 0.1rem;}
@@ -6335,8 +6345,10 @@ h2{font-size:17px;line-height:1.25;margin:0;font-weight:680;letter-spacing:-.02e
 .badge{font-size:11px;color:#c3cbff;background:#242d44;padding:1px 6px;border-radius:10px;margin-left:5px;font-weight:600}
 .muted,.alias{color:#a2afc3;font-size:.92em}
 .role{color:#aebcff;font-weight:540}
-.player{display:flex;flex-direction:column;gap:8px;min-height:0;align-self:start;max-height:100%}
-.personal-subtitles{flex:0 0 auto;height:64px;display:grid;align-content:safe center;overflow:auto;scrollbar-width:thin;background:#080b10;color:#fff;border-radius:6px;padding:8px 14px;text-align:center;white-space:pre-wrap;overflow-wrap:anywhere;font-size:16px;line-height:1.45}
+.player .head{margin:0;flex-wrap:wrap;gap:3px 10px}
+.player #now:empty,.player #watch-time:empty{display:none}
+.player{display:flex;padding:9px 14px;flex-direction:column;gap:5px;min-height:0;align-self:start;max-height:100%}
+.personal-subtitles{flex:0 0 auto;height:58px;display:grid;align-content:safe center;overflow:auto;scrollbar-width:thin;background:#080b10;color:#fff;border-radius:6px;padding:5px 14px;text-align:center;white-space:pre-wrap;overflow-wrap:anywhere;font-size:16px;line-height:1.45}
 .player-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex:0 0 auto}
 #historical-period{margin-left:auto;text-align:right;font-size:14px;font-weight:650;color:#dce1ff;max-width:100%}
 #historical-period a,.life-dates{color:#aebcff;text-decoration:none}
@@ -7387,7 +7399,7 @@ let displayedId=document.body.dataset.video;
 watchReset();
 if(displayedId&&getSavedPlayback(displayedId)>0){
   player.src=resumeEmbed(displayedId);
-  document.getElementById('now').textContent='Reprise à '+resumeTimeLabel(getSavedPlayback(displayedId));
+
 }
 refreshPersonalSubtitleSource();
 syncPeoplePosition(true);
@@ -7426,8 +7438,7 @@ function setPreview(id){
     currentVideoTime=null;lastTimeUpdate=0;pausedAtSample=false;sampledPlayerState=null;
     playbackUnavailable(false);
     player.src=resumeEmbed(id);
-    const savedTime=getSavedPlayback(id);
-    document.getElementById('now').textContent=savedTime?'Reprise à '+resumeTimeLabel(savedTime):'';
+    document.getElementById('now').textContent='';
     fitVideo();
   }
   refreshPersonalSubtitleSource();
@@ -9025,10 +9036,60 @@ LIBRARY_DATE_SORTS={
 }
 
 
-def sorted_library_items(library,mode):
+WATCH_SORTS=("Aucune lecture enregistrée en premier","Reprise croissante • vidéos commencées en premier")
+
+def library_positions(library):
+    import streamlit.components.v1 as components
+    ids=sorted({str(item["id"]) for item in library})
+    encoded=json.dumps(ids,ensure_ascii=True).replace("<",r"\u003c")
+    key="watch_signal_"+hashlib.sha256(encoded.encode()).hexdigest()[:16]
+    st.markdown(f"<style>.st-key-{key}{{position:absolute!important;width:1px!important;height:1px!important;opacity:0;pointer-events:none;overflow:hidden}}</style>",unsafe_allow_html=True)
+    raw=st.text_input("Positions de lecture locales",key=key,label_visibility="collapsed")
+    components.html("<script>"+WATCH_JS+"\nconst ids="+encoded+";const key="+json.dumps(key)+""";
+    function syncPositions(){
+      const host=window.parent;
+      const input=host.document.querySelector('.st-key-'+key+' input');
+      if(!input)return;
+      let value;
+      try{
+        value=JSON.stringify(ids.map(id=>{
+          const resume=Math.floor(Number(host.localStorage.getItem('eclaireur.playback.v1.'+id)));
+          if(Number.isFinite(resume)&&resume>0)return resume;
+          const seen=watchRead(id).ranges.reduce((n,[x,y])=>n+Math.max(0,y-x),0);
+          return Math.floor(seen);
+        }));
+      }catch(_){value='unavailable';}
+      if(input.value===value)return;
+      const setter=Object.getOwnPropertyDescriptor(host.HTMLInputElement.prototype,'value').set;
+      input.focus({preventScroll:true});
+      setter.call(input,value);
+      input.dispatchEvent(new host.Event('input',{bubbles:true}));
+      input.blur();
+    }
+    syncPositions();
+    const timer=setInterval(syncPositions,1500);
+    window.addEventListener('pagehide',()=>clearInterval(timer),{once:true});
+    </script>""",height=0)
+    if not raw:return None
+    try:
+        values=json.loads(raw)
+        if isinstance(values,list) and len(values)==len(ids) and all(type(v) is int and v>=0 for v in values):
+            return dict(zip(ids,values))
+    except ValueError:
+        pass
+    st.warning("Suivi de lecture indisponible dans ce navigateur. Tri par dernière modification.")
+    return {}
+
+
+def sorted_library_items(library,mode,positions=None):
     # La date saved_at est celle de modification réelle de la fiche.
     items=sorted(library,key=lambda r:str(r.get("saved_at") or r.get("analysis_finished_at") or ""),reverse=True)
-    if mode=="Dernière modification":return items
+    if mode in WATCH_SORTS and positions:
+        def playback_order(row):
+            seconds=positions.get(str(row["id"]),0)
+            return (seconds>0,seconds) if mode==WATCH_SORTS[0] else (seconds==0,seconds)
+        return sorted(items,key=playback_order)
+    if mode in WATCH_SORTS or mode=="Dernière modification":return items
     if mode=="Transcription • 0 en premier":
         return sorted(items,key=lambda row:library_transcript_count(row.get("transcript") or "")>0)
     if mode=="Première modification":
@@ -9331,7 +9392,7 @@ def render_library(library):
     header,sorting=st.columns([4,1.6],vertical_alignment="center")
     with header:st.title("Ma bibliothèque")
     with sorting:
-        mode=st.selectbox("Trier la bibliothèque",["Dernière modification","Première modification","Transcription • 0 en premier",*LIBRARY_DATE_SORTS,"Siècles croissants","Siècles décroissants"],
+        mode=st.selectbox("Trier la bibliothèque",["Dernière modification","Première modification","Transcription • 0 en premier",*WATCH_SORTS,*LIBRARY_DATE_SORTS,"Siècles croissants","Siècles décroissants"],
                           key="library_sort_mode",label_visibility="collapsed")
     if st.session_state.get("library_save_notice"):
         st.warning(st.session_state["library_save_notice"])
@@ -9350,7 +9411,13 @@ def render_library(library):
             st.info("Aucune vidéo trouvée. Essayez un autre nom ou effacez la recherche.")
     with st.expander("Importer les vidéos d’une chaîne YouTube"):
         channel_controls()
-    ordered=sorted_library_items(filtered,mode)
+    positions=None
+    if mode in WATCH_SORTS and filtered:
+        positions=library_positions(library)
+        if positions is None:
+            st.caption("Chargement des positions de lecture de ce navigateur…")
+            return
+    ordered=sorted_library_items(filtered,mode,positions)
     if len(ordered)>30:
         pages=(len(ordered)+29)//30
         page=st.number_input(f"Page sur {pages} · 30 vidéos par page",1,pages,1,step=1,
@@ -9449,9 +9516,9 @@ def main():
         return
     if not GH_STATE.get("error") and GH_STATE.get("verified")!=git_excel_id(LIBRARY_XLSX.read_bytes()):
         sync_excel_backup()
-    github_indicator()
     pending_save=st.session_state.get("excel_pending")
     if pending_save:
+        github_indicator()
         st.warning("Fiche non enregistrée. Fermez Excel et réessayez avant de poursuivre.")
         if st.button("Réessayer la sauvegarde"):
             try:
@@ -9478,7 +9545,7 @@ def main():
         library=load_library()
     brand, nav = st.columns([3, 2], vertical_alignment="center")
     with brand:
-        st.markdown('<div class="brand"><span class="brand-icon">◈</span> Éclaireur</div>', unsafe_allow_html=True)
+        github_indicator(show_brand=True)
     with nav:
         home, a, b = st.columns([1,1,1.35])
         is_home=st.session_state.page=="Explorer" and not st.session_state.get("video_url","").strip()
