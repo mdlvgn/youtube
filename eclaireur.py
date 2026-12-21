@@ -5761,6 +5761,12 @@ def timed_transcript_markup(transcript,identity_pattern=""):
     return "\n".join(parts)
 
 
+# Liste figée du classeur initial, indépendante du tri et des nouveaux imports.
+INITIAL_VIDEO_IDS = frozenset(('5PExmYEWPf8', 'hUryKk-939o', 'QsYOzIgUcSY', 'OXljY-MSxIE', '1Xy9vCibtpQ', 'J5ws1hWyFpI', '4r6vzcWrH_k', 'd4CsBF_D9Os', 'T9jPRHc51OA', 'io_pLfWCIks', 'CbjymrHDNuo', 'pv2QcFldeJY', 'Im2G3FCk-fk'))
+
+def can_punctuate(record):
+    return record.get("id") in INITIAL_VIDEO_IDS and not record.get("punctuation_done")
+
 def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> str:
     """Tableau de bord client autonome : les liens changent l'heure du même
     lecteur intégré sans relancer Python ni ouvrir un autre onglet."""
@@ -5853,9 +5859,11 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
     encoded=base64.b64encode(transcript.encode("utf-8")).decode("ascii")
     download=(f'<a class="download-txt" href="data:text/plain;charset=utf-8;base64,{encoded}" '
               f'download="transcription_{safe(vid)}.txt">↓ Télécharger (.txt)</a>') if transcript else ""
+    punct_button = ('<button type="button" class="transcript-btn" data-transcript-action="punctuate">Ponctuer le texte</button>'
+                    if not preview and can_punctuate(record) else "")
     controls="" if preview else (
         f'<button type="button" class="transcript-btn transcript-primary" data-transcript-action="save"{" disabled" if not transcript.strip() else ""}>Sauvegarder</button>'
-        '<button type="button" class="transcript-btn" data-transcript-action="punctuate">Ponctuer le texte</button>'
+        f'{punct_button}'
         '<button type="button" id="transcript-find-toggle" class="transcript-btn" aria-expanded="false" aria-controls="transcript-find-panel">Rechercher / remplacer</button>')
     edit_status="Transcription sauvegardée · Personnes actualisées." if record.get("transcript_edit_nonce") else ""
     toolbar=(f'<div class="transcript-toolbar">{controls}{download}'
@@ -5889,7 +5897,7 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
     transcript_html+='</div>'
     transcript_html+=(f'<textarea id="transcript-editor" class="transcript-editor" aria-label="Modifier la transcription" '
                       f'data-edit-nonce="{safe(record.get("transcript_edit_nonce",""))}" spellcheck="false" hidden>{safe(transcript)}</textarea>')
-    if not preview:
+    if punct_button:
         prepared=punctuate_transcript(transcript,record.get("language",""))
         transcript_html+=f'<textarea hidden id="punctuation-base">{safe(prepared)}</textarea>'
     ocr_text=ocr_record_text(record)
@@ -6572,7 +6580,7 @@ function updateTranscriptControls(message=''){
   }
   if(status){
     if(message)status.textContent=message;
-    else if(pending)status.textContent=pendingTranscriptMode==='save'?'Sauvegarde et actualisation des personnes…':'Régénération demandée…';
+    else if(pending)status.textContent=pendingTranscriptMode==='punctuate'?'Enregistrement de la ponctuation…':pendingTranscriptMode==='save'?'Sauvegarde et actualisation des personnes…':'Régénération demandée…';
     else if(dirty)status.textContent='Modifications non sauvegardées.';
     else status.textContent='';
   }
@@ -6821,7 +6829,7 @@ function sendTranscript(mode){
   const editor=document.getElementById('transcript-editor');
   const status=document.getElementById('transcript-status');
   if(!editor||!status||!displayedId||displayedId!==analyzedId||pendingTranscriptNonce)return;
-  if(mode!=='save')return;
+  if(mode!=='save'&&mode!=='punctuate')return;
   if(!editor.value.trim()){updateTranscriptControls('La transcription ne peut pas être vide.');return;}
   try{
     const input=window.parent.document.querySelector('.st-key-transcript_signal input');
@@ -7150,7 +7158,7 @@ function punctuateEditor(){
     const target=area.querySelectorAll('[data-transcript-time]')[idx];
     reading.scrollTop=target?reading.scrollTop+target.getBoundingClientRect().top-anchor:top;
   }
-  updateTranscriptControls();
+  sendTranscript('punctuate');
 }
 document.addEventListener('click',event=>{
   const link=event.target.closest?.('#transcript a.download-txt');
@@ -7265,6 +7273,8 @@ window.eclaireurUpdate=function(payload){
     }
   }
   if(keepDraft&&acknowledged){
+    if(!incoming.querySelector('[data-transcript-action="punctuate"]'))
+      document.querySelector('[data-transcript-action="punctuate"]')?.remove();
     const draft=oldEditor.value;
     oldEditor.defaultValue=nextEditor.value;oldEditor.value=draft;
     oldEditor.dataset.editNonce=nextEditor.dataset.editNonce;
@@ -7375,6 +7385,10 @@ def analysis_worker(vid,existing,status):
         if not (record.get("transcript") or record.get("transcript_manual") or record.get("transcript_original")):
             stage("Nouvelle tentative de récupération de la transcription…")
             enrich_transcript(record)
+            if record.get("transcript"):
+                record["transcript_original"]=clean_transcript_text(record["transcript"])
+                record["transcript"]=punctuate_transcript(record["transcript_original"],record.get("language",""))
+                ensure_keywords(record)
         stage("Actualisation des personnes mentionnées…")
         for field in ("people_signature","verified_person_details","verified_people","verification_signature","verification_note"):
             record.pop(field,None)
@@ -7462,7 +7476,11 @@ def transcript_edit_worker(vid,existing,status,text,nonce,mode="regenerate"):
     record=copy.deepcopy(existing)
     previous=record.get("transcript","")
     # Régénérer n'autorise jamais l'enregistrement d'une nouvelle transcription.
-    edited=clean_transcript_text(text) if mode=="save" else previous
+    if mode=="punctuate":
+        if not can_punctuate(record):
+            raise ValueError("Ponctuation déjà effectuée ou vidéo non concernée.")
+        record["punctuation_done"]=True
+    edited=clean_transcript_text(text) if mode in ("save","punctuate") else previous
     if not edited.strip():raise ValueError("La transcription ne peut pas être vide.")
     if edited!=previous:
         record["transcript_manual"]=edited
@@ -7524,13 +7542,13 @@ def submit_transcript_edit():
         existing=st.session_state.get("current")
         text=payload.get("text");nonce=payload.get("nonce");mode=payload.get("mode","regenerate")
         if (payload.get("id")!=vid or not existing or existing.get("id")!=vid
-            or not isinstance(text,str) or len(text)>4000000 or (mode in ("save","regenerate") and not text.strip())
-            or not isinstance(nonce,str) or not nonce.isdigit() or mode not in ("save","regenerate","ocr_save","ocr_regenerate")):raise ValueError()
+            or not isinstance(text,str) or len(text)>4000000 or (mode in ("save","punctuate","regenerate") and not text.strip())
+            or not isinstance(nonce,str) or not nonce.isdigit() or mode not in ("save","punctuate","regenerate","ocr_save","ocr_regenerate")):raise ValueError()
     except (ValueError,TypeError,AttributeError,UnicodeError):
         st.session_state["analysis_error"]="Transcription : ouvrez une vidéo analysée et saisissez un texte valide."
         return
     st.session_state["analysis_error"]=""
-    status={"lock":threading.Lock(),"text":"Sauvegarde de la transcription OCR…" if mode=="ocr_save" else "Sauvegarde de la transcription…" if mode=="save" else "Régénération des personnes mentionnées…"}
+    status={"lock":threading.Lock(),"text":"Sauvegarde de la transcription OCR…" if mode=="ocr_save" else "Sauvegarde de la transcription…" if mode in ("save","punctuate") else "Régénération des personnes mentionnées…"}
     worker=ocr_edit_worker if mode.startswith("ocr_") else transcript_edit_worker
     future=analysis_pool().submit(worker,vid,existing,status,text,nonce,mode)
     st.session_state["analysis_job"]={"id":vid,"status":status,"future":future,"kind":"transcript_edit"}
@@ -7606,6 +7624,8 @@ def update_analysis_job():
         save_error=job["status"].get("save_error","")
         if save_error and not job["status"].get("saved"):
             st.session_state["excel_pending"]=record
+            if record.get("transcript_edit_action")=="punctuate" and job.get("kind")=="transcript_edit":
+                record=dict(record, punctuation_done=False)
         if job.get("kind")!="dates":
             st.session_state["library_save_notice"]=save_error
         try: live_id=video_id(st.session_state.get("video_url",""))
@@ -8580,6 +8600,80 @@ def sorted_library_items(library,mode):
     return [item for _,item in known]+unknown
 
 
+SECRETS_CHANNEL = "UC38MST1QfDAypgrjjr6FPBw"
+
+def secrets_catalog():
+    from yt_dlp import YoutubeDL
+    # La playlist des mises en ligne inclut les formats courts et les rediffusions.
+    playlist = "UU" + SECRETS_CHANNEL[2:]
+    url = "https://www.youtube.com/playlist?list=" + playlist
+    opts = dict(extract_flat=True, skip_download=True, quiet=True,
+                socket_timeout=20, retries=2, extractor_retries=2,
+                ignoreerrors=False, lazy_playlist=True)
+    videos = {}
+    with YoutubeDL(opts) as ydl:
+        data = ydl.extract_info(url, download=False)
+        if data.get("id") != playlist or data.get("channel_id") not in (None,"",SECRETS_CHANNEL):
+            raise ValueError("La chaîne ne correspond pas.")
+        for row in data["entries"]:
+            if not row or row.get("channel_id") not in (None,"",SECRETS_CHANNEL):
+                continue
+            vid = row.get("id") or ""
+            title = (row.get("title") or "").strip()
+            if not ID_PATTERN.fullmatch(vid) or not title or title.lower() in ("[private video]","[deleted video]"):
+                continue
+            if row.get("availability") in ("private","premium_only","subscriber_only","needs_auth"):
+                continue
+            videos[vid] = title
+    if not videos:
+        raise ValueError("Catalogue vide.")
+    return videos
+
+
+def merge_secrets(videos):
+    with LIBRARY_EXPORT_LOCK:
+        library = load_library()
+        known = {r["id"] for r in library}
+        added = []
+        stamp = datetime.now().isoformat(timespec="microseconds")
+        for vid,title in videos.items():
+            if vid in known:
+                continue
+            record = new_record(vid)
+            record.update(title=title,channel="Secrets d'Histoire - France Télévisions",
+                          discovery_pending_analysis=True,saved_at=stamp)
+            added.append(record)
+        if added:
+            export_library_excel(added + library)
+        return len(added)
+
+
+def secrets_controls():
+    with st.expander("Secrets d’Histoire · Import et sauvegarde", expanded=True):
+        st.caption("Importe les vidéos publiques trouvées, extraits et Shorts compris. Les fiches existantes restent intactes. L’analyse se lance séparément.")
+        if st.button("Importer les vidéos de Secrets d’Histoire",disabled=bool(st.session_state.get("analysis_job"))):
+            st.session_state.pop("secrets_notice",None)
+            try:
+                with st.spinner("Lecture de la chaîne YouTube…"):
+                    videos = secrets_catalog()
+            except Exception as exc:
+                st.error(f"Catalogue YouTube inaccessible ({type(exc).__name__}). Aucun ajout. Réessayez plus tard.")
+            else:
+                try:
+                    with st.spinner("Enregistrement dans Excel…"):
+                        count = merge_secrets(videos)
+                except Exception as exc:
+                    st.error(f"Échec de l’enregistrement Excel ({type(exc).__name__}).")
+                else:
+                    st.session_state["secrets_notice"] = f"{len(videos)} vidéos trouvées · {count} ajoutées · {len(videos)-count} déjà présentes. Téléchargez le classeur pour conserver vos ajouts."
+                    st.rerun()
+        if st.session_state.get("secrets_notice"):
+            st.success(st.session_state["secrets_notice"])
+            st.download_button("Télécharger la bibliothèque Excel",LIBRARY_XLSX.read_bytes(),
+                               file_name=LIBRARY_XLSX.name,
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
 def render_library(library):
     if "video_url" in st.session_state:
         st.session_state["video_url"]=st.session_state["video_url"]
@@ -8594,7 +8688,13 @@ def render_library(library):
         analysis_light_poll()
     if not library:
         st.info("Aucune vidéo enregistrée pour le moment.")
-    for item in sorted_library_items(library,mode):
+    secrets_controls()
+    ordered=sorted_library_items(library,mode)
+    if len(ordered)>30:
+        pages=(len(ordered)+29)//30
+        page=st.number_input(f"Page sur {pages} · 30 vidéos par page",1,pages,1,step=1)
+        ordered=ordered[(page-1)*30:page*30]
+    for item in ordered:
         with st.container(border=True):
             pic, info, actions = st.columns([1.3, 3, 1.4], vertical_alignment="center")
             with pic:
@@ -8677,7 +8777,11 @@ def main():
     if pending_save:
         st.warning("Fiche non enregistrée. Fermez Excel et réessayez avant de poursuivre.")
         if st.button("Réessayer la sauvegarde"):
-            try:save_record(pending_save)
+            try:
+                save_record(pending_save)
+                if (st.session_state.get("current") or {}).get("id")==pending_save["id"]:
+                    st.session_state.current=pending_save
+                    st.session_state.revision+=1
             except Exception as exc:st.error(str(exc))
             else:
                 st.session_state.pop("excel_pending",None)
