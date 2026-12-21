@@ -8962,15 +8962,19 @@ def library_search_text_names(names):
 def filter_library(library,query):
     query=query.translate(str.maketrans('«»“”','""""'))
     pieces=query.split('"') if query.count('"')%2==0 else [query]
-    terms=[(library_search_text(piece),bool(i%2)) for i,piece in enumerate(pieces)
-           if library_search_text(piece)]
+    terms=[]
+    for i,piece in enumerate(pieces):
+        cleaned=library_search_text(piece)
+        if cleaned:
+            terms.extend([cleaned] if i%2 else cleaned.split())
+    terms=sorted(set(terms))
     if not terms:
         return library,{}
     matches={}
     for record in library:
         hits=[]
-        for needle,whole in terms:
-            fields=library_matches(record,needle,whole)
+        for needle in terms:
+            fields=library_matches(record,needle,True)
             if not fields:
                 break
             hits.extend(fields)
@@ -8995,7 +8999,7 @@ def render_library(library):
         st.info("Aucune vidéo enregistrée pour le moment.")
     query=st.text_input("Rechercher dans ma bibliothèque",
         placeholder="Titre, personne ou passage de transcription…",key="library_query",
-        help="Exemple : « roi » « reine » exige les deux mots entiers, même dans des champs différents. Accents et majuscules ignorés.")
+        help="Tapez roi reine pour trouver les deux mots, même dans des champs différents. Utilisez « Louis XIV » pour une expression exacte. Accents et majuscules ignorés.")
     filtered,matches=filter_library(library,query)
     if library_search_text(query):
         if filtered:
