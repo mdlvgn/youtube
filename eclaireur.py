@@ -6184,7 +6184,7 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
     punct_button = ('<button type="button" class="transcript-btn" data-transcript-action="punctuate">Ponctuer le texte</button>'
                     if not preview and can_punctuate(record) else "")
     controls="" if preview else (
-        f'<button type="button" class="transcript-btn transcript-primary" data-transcript-action="save"{" disabled" if not transcript.strip() else ""}>Sauvegarder</button>'
+        f'<button type="button" class="transcript-btn transcript-primary" data-transcript-action="save" disabled>Sauvegarder</button>'
         f'{punct_button}'
         '<button type="button" id="transcript-find-toggle" class="transcript-btn" aria-expanded="false" aria-controls="transcript-find-panel">Rechercher / remplacer</button>')
     if vid and not preview and not transcript.strip():
@@ -6347,6 +6347,7 @@ a{color:#b4bdff}
 #transcript-editable:empty::before,#ocr-editable:empty::before{content:attr(data-placeholder);color:#a2afc3;pointer-events:none}
 #transcript-editable:focus-visible,#ocr-editable:focus-visible{outline:1px solid #465477;outline-offset:-1px}
 .transcript-btn:disabled{opacity:.5;cursor:default}
+.transcript-btn[data-transcript-action="save"]:disabled{background:#343e4c;color:#abb4c1;border-color:#485361;opacity:1;cursor:not-allowed}
 .download-txt{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:5px 13px;background:#9daaff;color:#111726;border-radius:8px;font-size:12px;font-weight:650;text-decoration:none}
 .download-txt:hover{background:#bac4ff;color:#111726}
 [hidden]{display:none!important}
@@ -6893,7 +6894,7 @@ function updateTranscriptControls(message=''){
   const status=document.getElementById('transcript-status');
   const dirty=transcriptDirty(),pending=!!pendingTranscriptNonce;
   const save=document.querySelector('[data-transcript-action="save"]');
-  if(save)save.disabled=pending||!editor?.value.trim();
+  if(save)save.disabled=pending||!dirty||!editor?.value.trim();
   const punct=document.querySelector('[data-transcript-action="punctuate"]');
   if(punct){
     punct.disabled=pending||!editor?.value.trim();
@@ -7158,6 +7159,7 @@ function sendTranscript(mode){
   const status=document.getElementById('transcript-status');
   if(!editor||!status||!displayedId||displayedId!==analyzedId||pendingTranscriptNonce)return;
   if(mode!=='save'&&mode!=='punctuate')return;
+  if(mode==='save'&&!transcriptDirty())return;
   if(!editor.value.trim()){updateTranscriptControls('La transcription ne peut pas être vide.');return;}
   try{
     const input=window.parent.document.querySelector('.st-key-transcript_signal input');
