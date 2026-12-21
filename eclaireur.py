@@ -9433,6 +9433,13 @@ def filter_library(library,query,positions=None):
     if re.search(seen_pattern,query,re.I):
         library=[r for r in library if is_seen(r["id"],positions)]
         query=re.sub(seen_pattern," ",query,flags=re.I).replace('" "',' ')
+    if '"' not in query and library_search_text(query) in {"secret d histoire","secrets d histoire"}:
+        query='secrets d histoire'
+    if re.match(r"^\s*cha[iî]ne\s*:",query,re.I):
+        channel=library_search_text(query.split(":",1)[1])
+        if channel=="secret d histoire":channel="secrets d histoire"
+        records=[item for item in library if channel in library_search_text(item.get("channel") or "")]
+        return records,{item["id"]:["Chaîne"] for item in records}
     terms=library_query_terms(query)
     if not terms:
         return library,{}
@@ -9500,7 +9507,7 @@ def show_dice(library,positions):
         item=pick_unseen(library,positions,previous)
         if not item:
             clear_dice()
-            st.info("Toutes les vidéos sont déjà marquées « Déjà vu ».")
+            st.info("Toutes les vidéos de cette sélection sont déjà marquées « Déjà vu ».")
             return
         st.session_state["dice_id"]=item["id"]
     else:
@@ -9542,7 +9549,7 @@ def render_library(library):
         st.info("Aucune vidéo enregistrée pour le moment.")
     query=st.text_input("Rechercher dans ma bibliothèque",
         placeholder="Titre, chaîne, date, personne, transcription ou « déjà vu »…",key="library_query",
-        help="Combinez une chaîne, une date et des mots, par exemple Free Documentary 2025. Les dates de la vidéo et de mise en ligne sont recherchées (12 janvier 2025 ou 12/01/2025). Utilisez « Louis XIV » pour une expression exacte. Accents et majuscules ignorés.")
+        help="Pour limiter la recherche à une chaîne, tapez chaîne: Secrets d’Histoire. Combinez une chaîne, une date et des mots, par exemple Free Documentary 2025. Les dates de la vidéo et de mise en ligne sont recherchées (12 janvier 2025 ou 12/01/2025). Utilisez « Louis XIV » pour une expression exacte. Accents et majuscules ignorés.")
     positions=None
     drawing=st.session_state.get("dice_pending") or st.session_state.get("dice_id")
     if library and (drawing or mode in WATCH_SORTS or re.search(seen_pattern,query,re.I)):
@@ -9550,9 +9557,12 @@ def render_library(library):
         if positions is None:
             st.caption("Chargement des positions de lecture de ce navigateur…")
             return
-    if drawing:
-        show_dice(library,positions)
     filtered,matches=filter_library(library,query,positions)
+    if drawing:
+        if filtered:
+            show_dice(filtered,positions)
+        else:
+            clear_dice()
     if library_search_text(query):
         if filtered:
             st.caption(f"{len(filtered)} résultat(s) sur {len(library)} vidéos")
@@ -9561,11 +9571,16 @@ def render_library(library):
     with st.expander("Importer les vidéos d’une chaîne YouTube"):
         channel_controls()
     ordered=sorted_library_items(filtered,mode,positions)
-    if len(ordered)>30:
+    total=len(ordered)
+    page=1
+    if total>30:
         pages=(len(ordered)+29)//30
         page=st.number_input(f"Page sur {pages} · 30 vidéos par page",1,pages,1,step=1,
                              key="library_page_"+hashlib.sha256((mode+query+str(pages)).encode()).hexdigest())
-        ordered=ordered[(page-1)*30:page*30]
+    start=(page-1)*30
+    ordered=ordered[start:start+30]
+    if total and library_search_text(query):
+        st.caption(f"Résultats {start+1} à {start+len(ordered)} sur {total} · Page {page} sur {(total+29)//30}")
     for item in ordered:
         with st.container(border=True):
             pic, info, actions = st.columns([1.3, 3, 1.4], vertical_alignment="center")
@@ -9607,6 +9622,8 @@ def sync_playback_video(vid):
 
 
 def main():
+    if "library_query" in st.session_state:
+        st.session_state["library_query"]=st.session_state["library_query"]
     configure_excel_backup()
     if GH_STATE["base"] is None:
         github_indicator()
