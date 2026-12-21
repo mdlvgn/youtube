@@ -9474,6 +9474,22 @@ def pick_unseen(library,positions,previous=None):
     return random.choice([row for row in pool if row["id"]!=previous] or pool)
 
 
+def render_library_details(item, matches=None):
+    st.markdown(f'<div class="paper-title">{safe(item.get("title") or "Vidéo YouTube")}</div>'
+                f'<div class="paper-meta">{safe(item.get("channel") or "Chaîne inconnue")}</div>'+library_dates_html(item),
+                unsafe_allow_html=True)
+    if matches and item["id"] in matches:
+        st.caption("Trouvé dans " + " · ".join(matches[item["id"]]))
+    period=library_period_data(item)
+    if period.get("label"):
+        label=period["label"]+(" · "+period["dates"] if period.get("dates") else "")
+        st.markdown(f'<div class="paper-meta" title="{safe(period.get("source",""))}"><strong>{safe(label)}</strong></div>',unsafe_allow_html=True)
+    st.markdown(f'<div class="watch-line" role="status" data-watch-id="{safe(item["id"])}" data-seconds="{duration_seconds(item.get("duration"))}" style="color:#bac6ff;font-size:.86rem"></div>',unsafe_allow_html=True)
+    st.caption(library_card_caption(item))
+    completed=analysis_completion_label(item)
+    if completed:st.caption(completed)
+
+
 def show_dice(library,positions):
     if not positions:
         clear_dice()
@@ -9498,8 +9514,7 @@ def show_dice(library,positions):
             st.image(f'https://i.ytimg.com/vi/{item["id"]}/mqdefault.jpg',use_container_width=True)
         with description:
             st.caption("🎲 Suggestion de la bibliothèque")
-            st.markdown(f'<div class="paper-title">{safe(item.get("title") or "Vidéo YouTube")}</div>'
-                        f'<div class="paper-meta">{safe(item.get("channel",""))}</div>'+library_dates_html(item),unsafe_allow_html=True)
+            render_library_details(item)
         with actions:
             if st.button("Ouvrir",key="dice_open_"+item["id"],type="primary",use_container_width=True):
                 open_library_item(item)
@@ -9557,19 +9572,7 @@ def render_library(library):
             with pic:
                 st.image(f'https://i.ytimg.com/vi/{item["id"]}/mqdefault.jpg', use_container_width=True)
             with info:
-                st.markdown(f'<div class="paper-title">{safe(item.get("title") or "Vidéo YouTube")}</div>'
-                            f'<div class="paper-meta">{safe(item.get("channel") or "Chaîne inconnue")}</div>'+library_dates_html(item),
-                            unsafe_allow_html=True)
-                if item["id"] in matches:
-                    st.caption("Trouvé dans " + " · ".join(matches[item["id"]]))
-                period=library_period_data(item)
-                if period.get("label"):
-                    label=period["label"]+(" · "+period["dates"] if period.get("dates") else "")
-                    st.markdown(f'<div class="paper-meta" title="{safe(period.get("source",""))}"><strong>{safe(label)}</strong></div>',unsafe_allow_html=True)
-                st.markdown(f'<div class="watch-line" role="status" data-watch-id="{safe(item["id"])}" data-seconds="{duration_seconds(item.get("duration"))}" style="color:#bac6ff;font-size:.86rem"></div>',unsafe_allow_html=True)
-                st.caption(library_card_caption(item))
-                completed=analysis_completion_label(item)
-                if completed:st.caption(completed)
+                render_library_details(item, matches)
             with actions:
                 if st.button("Ouvrir", key=f'open_{item["id"]}', use_container_width=True):
                     open_library_item(item)
