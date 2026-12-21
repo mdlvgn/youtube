@@ -2999,21 +2999,7 @@ def cleanup_already_done(path):
                 CLEANUP_TAG.encode() in book.read("docProps/core.xml"))
 
 
-def cleanup_short_videos():
-    """Nettoyage ponctuel, uniquement après confirmation de la copie distante."""
-    with LIBRARY_EXPORT_LOCK:
-        if cleanup_already_done(LIBRARY_XLSX):
-            return None
-        if GH_STATE.get("error") or GH_STATE.get("verified")!=git_excel_id(LIBRARY_XLSX.read_bytes()):
-            raise ValueError("Nettoyage suspendu. Vérifiez la synchronisation GitHub.")
-        records=load_library()
-        kept=[r for r in records if not 0 < duration_seconds(r.get("duration")) < 900]
-        removed=len(records)-len(kept)
-        export_library_excel(kept,mark_cleanup=True)
-        return removed
-
-
-def export_library_excel(records, destination=None, *, mark_cleanup=False):
+def export_library_excel(records, destination=None):
     """Classeur autonome. Les feuilles visibles sont régénérées depuis les fiches complètes."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -3024,7 +3010,7 @@ def export_library_excel(records, destination=None, *, mark_cleanup=False):
     dictionary_rows=read_dictionary_rows(destination)
     professions=read_professions(destination)
     wb=Workbook()
-    if mark_cleanup or cleanup_already_done(destination):
+    if cleanup_already_done(destination):
         wb.properties.keywords=CLEANUP_TAG
     wb.remove(wb.active)
     row_counters={}
@@ -8741,6 +8727,11 @@ def sorted_library_items(library,mode):
     # La date saved_at est celle de modification réelle de la fiche.
     items=sorted(library,key=lambda r:str(r.get("saved_at") or r.get("analysis_finished_at") or ""),reverse=True)
     if mode=="Dernière modification":return items
+    if mode=="Première modification":
+        def oldest_first(row):
+            stamp=row.get("saved_at") or row.get("analysis_finished_at") or ""
+            return (not stamp,str(stamp))
+        return sorted(library,key=oldest_first)
     known=[];unknown=[]
     if mode in LIBRARY_DATE_SORTS:
         column,descending=LIBRARY_DATE_SORTS[mode]
@@ -8938,7 +8929,9 @@ def library_search_text(text):
     return re.sub(r"[\W_]+"," ",text).strip()
 
 
-def library_matches(record,needle):
+def library_matches(record,needle,whole=False):
+    def contains(text):
+        return (" "+needle+" ") in (" "+text+" ") if whole else needle in text
     people=record.get("manual_people")
     if people is None:
         people=record.get("verified_person_details")
@@ -8950,13 +8943,13 @@ def library_matches(record,needle):
     def name(p):
         return str((p.get("name") if isinstance(p,dict) else p) or "")
     hits=[]
-    if needle in library_search_text(record.get("title") or ""):
+    if contains(library_search_text(record.get("title") or "")):
         hits.append("Titre")
-    if any(needle in part for part in
+    if any(contains(part) for part in
            library_search_text_names(tuple(name(p) for p in names))):
         hits.append("Personnes mentionnées")
     for label,field in (("Transcription","transcript"),("Transcription OCR","ocr_transcript")):
-        if needle in library_search_text(record.get(field) or ""):
+        if contains(library_search_text(record.get(field) or "")):
             hits.append(label)
     return hits
 
@@ -8967,14 +8960,22 @@ def library_search_text_names(names):
 
 
 def filter_library(library,query):
-    needle=library_search_text(query)
-    if not needle:
+    query=query.translate(str.maketrans('«»“”','""""'))
+    pieces=query.split('"') if query.count('"')%2==0 else [query]
+    terms=[(library_search_text(piece),bool(i%2)) for i,piece in enumerate(pieces)
+           if library_search_text(piece)]
+    if not terms:
         return library,{}
     matches={}
     for record in library:
-        hits=library_matches(record,needle)
-        if hits:
-            matches[record["id"]]=hits
+        hits=[]
+        for needle,whole in terms:
+            fields=library_matches(record,needle,whole)
+            if not fields:
+                break
+            hits.extend(fields)
+        else:
+            matches[record["id"]]=list(dict.fromkeys(hits))
     return [r for r in library if r["id"] in matches],matches
 
 
@@ -8984,7 +8985,7 @@ def render_library(library):
     header,sorting=st.columns([4,1.6],vertical_alignment="center")
     with header:st.title("Ma bibliothèque")
     with sorting:
-        mode=st.selectbox("Trier la bibliothèque",["Dernière modification",*LIBRARY_DATE_SORTS,"Siècles croissants","Siècles décroissants"],
+        mode=st.selectbox("Trier la bibliothèque",["Dernière modification","Première modification",*LIBRARY_DATE_SORTS,"Siècles croissants","Siècles décroissants"],
                           key="library_sort_mode",label_visibility="collapsed")
     if st.session_state.get("library_save_notice"):
         st.warning(st.session_state["library_save_notice"])
@@ -8994,7 +8995,7 @@ def render_library(library):
         st.info("Aucune vidéo enregistrée pour le moment.")
     query=st.text_input("Rechercher dans ma bibliothèque",
         placeholder="Titre, personne ou passage de transcription…",key="library_query",
-        help="Recherche dans toutes les fiches, y compris les transcriptions OCR. Les accents et les majuscules sont ignorés.")
+        help="Exemple : « roi » « reine » exige les deux mots entiers, même dans des champs différents. Accents et majuscules ignorés.")
     filtered,matches=filter_library(library,query)
     if library_search_text(query):
         if filtered:
@@ -9007,7 +9008,7 @@ def render_library(library):
     if len(ordered)>30:
         pages=(len(ordered)+29)//30
         page=st.number_input(f"Page sur {pages} · 30 vidéos par page",1,pages,1,step=1,
-                             key="library_page_"+hashlib.sha256((mode+library_search_text(query)+str(pages)).encode()).hexdigest())
+                             key="library_page_"+hashlib.sha256((mode+query+str(pages)).encode()).hexdigest())
         ordered=ordered[(page-1)*30:page*30]
     for item in ordered:
         with st.container(border=True):
@@ -9087,9 +9088,6 @@ def main():
             if GH_STATE.get("error"):
                 github_indicator()
                 return
-            removed=cleanup_short_videos()
-            if removed is not None:
-                st.info(f"Nettoyage terminé dans le classeur local · {removed} vidéo(s) de moins de 15 minutes supprimée(s).")
             st.session_state["ocr_refresh_version"]=version
         else:
             refresh_dictionary()
