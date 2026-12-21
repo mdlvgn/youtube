@@ -1,0 +1,7 @@
+[theme]
+base = "dark"
+
+[server]
+headless = true
+fileWatcherType = "none"
+maxUploadSize = 200
