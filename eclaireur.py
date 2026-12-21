@@ -488,6 +488,7 @@ METADATA_JS = r"""() => {
     channel: v.author || '',
     description: v.shortDescription || d?.innerText || '',
     date: m.publishDate || m.uploadDate || meta('datePublished') || meta('uploadDate') || '',
+    duration: Number(v.lengthSeconds || document.querySelector("video")?.duration || 0) || 0,
     language: v.defaultAudioLanguage || ''
   };
 }"""
@@ -642,35 +643,90 @@ def parse_transcript_html(raw: str) -> str:
     return format_transcript(parser.rows)
 
 
+PANEL_HTML_JS = r"""() => {
+  const panel = [...document.querySelectorAll(
+    'yt-section-list-renderer[data-target-id="PAmodern_transcript_view"],'+
+    'yt-section-list-renderer[panel-target-id="PAmodern_transcript_view"],'+
+    'ytd-transcript-segment-list-renderer'
+  )].find(el=>el.querySelector('transcript-segment-view-model,yt-transcript-segment-view-model,ytd-transcript-segment-renderer'));
+  return panel ? panel.outerHTML : '';
+}"""
+
+
+def panel_rows(driver):
+    # La nouvelle interface place les horaires accessibles à côté des phrases.
+    markup=browser_eval(driver,PANEL_HTML_JS)
+    if markup:
+        parser=TranscriptHTMLParser()
+        parser.feed(markup)
+        parser.close()
+        if parser.rows:
+            return parser.rows
+    return browser_eval(driver,SEGMENT_JS,SEGMENT_SELECTOR)
+
+
 def collect_segments(driver):
-    # Collecte tout le DOM, puis défile le conteneur si YouTube virtualise les lignes.
-    rows = []
-    seen = set()
-    stalled = 0
-    for _ in range(120):
-        current = browser_eval(driver, SEGMENT_JS, SEGMENT_SELECTOR)
-        new = [x for x in current if (x["t"], x["v"]) not in seen]
-        for x in new:
-            seen.add((x["t"], x["v"]))
-            rows.append(x)
-        changed = browser_eval(driver, r"""selector => {
-          let e = document.querySelector(selector);
-          while(e && e !== document.body) {
-            if(e.scrollHeight > e.clientHeight + 10 && e.clientHeight > 30 &&
-               ['auto','scroll'].includes(getComputedStyle(e).overflowY)) {
-              let before=e.scrollTop;
-              e.scrollTop=Math.min(e.scrollHeight, before+Math.max(150,e.clientHeight*.8));
-              return e.scrollTop!==before;
-            }
-            e=e.parentElement;
-          }
-          return false;
-        }""", SEGMENT_SELECTOR)
-        stalled = stalled + 1 if not changed and not new else 0
-        if stalled >= 2:
-            break
-        time.sleep(0.15)
-    return rows
+    """Parcourir les lignes avec recouvrement et vérifier la fin du panneau."""
+    scroll=r"""(selector,action)=>{
+      let e=document.querySelector(selector);
+      while(e && e!==document.body){
+        if(e.clientHeight>30 && ['auto','scroll'].includes(getComputedStyle(e).overflowY)
+           && e.scrollHeight>e.clientHeight+1)break;
+        e=e.parentElement;
+      }
+      if(!e||e===document.body)return [0,0,false];
+      if(action==='top')e.scrollTop=0;
+      if(action==='next')e.scrollTop+=Math.max(1,Math.floor(e.clientHeight*.65));
+      const busy=!!e.querySelector('[aria-busy="true"],tp-yt-paper-spinner[active]');
+      return [e.scrollTop,Math.max(0,e.scrollHeight-e.clientHeight),busy];
+    }"""
+    browser_eval(driver,scroll,SEGMENT_SELECTOR,"top")
+    rows={}
+    previous=set()
+    stable=0
+    end=None
+    deadline=time.monotonic()+80
+    while time.monotonic()<deadline:
+        time.sleep(.25)
+        pos,maximum,busy=browser_eval(driver,scroll,SEGMENT_SELECTOR,"read")
+        batch=panel_rows(driver)
+        if busy or not batch:
+            stable=0
+            continue
+        keys={(x["t"],x["v"]) for x in batch}
+        if not previous and pos>2:
+            return []
+        if previous and not keys.intersection(previous):
+            return []
+        previous=keys
+        for x in batch:
+            rows[(x["t"],x["v"])]=x
+        if pos<maximum-0.5:
+            stable=0
+            end=None
+            browser_eval(driver,scroll,SEGMENT_SELECTOR,"next")
+            continue
+        state=(maximum,len(rows),batch[-1]["t"],batch[-1]["v"])
+        stable=stable+1 if state==end else 0
+        end=state
+        if stable>=6:
+            return list(rows.values())
+    return []
+
+
+def caption_coverage(text,duration):
+    """Écarter les pistes manifestement tronquées. Les génériques peuvent être muets."""
+    stamps=[timestamp_seconds(t) for t in re.findall(r"(?m)^\[(\d{1,3}:\d\d(?::\d\d)?)\]",text or "")]
+    if not stamps or any(b<a for a,b in zip(stamps,stamps[1:])):
+        return False
+    duration=duration_seconds(duration)
+    if duration>=300:
+        margin=min(180,max(45,duration*.08))
+        if stamps[0]>margin or stamps[-1]<duration-margin:
+            return False
+        if any(b-a>max(120,margin) for a,b in zip(stamps,stamps[1:])):
+            return False
+    return True
 
 
 def browser_worker(vid: str) -> dict:
@@ -708,7 +764,7 @@ def browser_worker(vid: str) -> dict:
         last_expand = -100.
         last_click = -100.
         while time.monotonic() < deadline:
-            if browser_eval(driver, SEGMENT_JS, SEGMENT_SELECTOR):
+            if panel_rows(driver):
                 break
             # Refus des cookies facultatifs ; aucune tentative de contourner un contrôle d'accès.
             if click_visible(driver, buttons, consent):
@@ -727,7 +783,7 @@ def browser_worker(vid: str) -> dict:
             time.sleep(0.5)
 
         data = browser_eval(driver, METADATA_JS)
-        if not browser_eval(driver, SEGMENT_JS, SEGMENT_SELECTOR):
+        if not panel_rows(driver):
             data["transcript"] = ""
             data["note"] = "Selenium : aucun segment accessible dans YouTube. La vidéo, les sous-titres ou un contrôle d’accès peuvent empêcher la lecture."
             return data
@@ -759,7 +815,7 @@ def browser_subtitles(vid: str) -> dict:
             return {"note": "Selenium n’est pas installé dans le Python de Streamlit. Exécutez : python -m pip install -U selenium, puis relancez avec python -m streamlit."}
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # pas de console supplémentaire sous Windows
         completed = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--youtube-browser", vid],
-                                   capture_output=True, encoding="utf-8", errors="replace", timeout=150,
+                                   capture_output=True, encoding="utf-8", errors="replace", timeout=185,
                                    creationflags=flags)
         if completed.returncode != 0:
             return {"note": "Le processus Selenium a échoué. Vérifiez Chrome et l’installation de Selenium."}
@@ -960,6 +1016,8 @@ def punctuate_transcript(text, language=""):
 def import_caption_text(raw):
     raw=raw.lstrip("\ufeff").replace("\r\n","\n").replace("\r","\n").strip()
     if not raw:return ""
+    if re.search(r"<(?:yt-section-list-renderer|(?:yt-)?transcript-segment-view-model|ytd-transcript-segment-renderer|!doctype html|html)\b",raw,re.I):
+        return parse_transcript_html(raw)
     cue=r"(?:\d{1,3}:)?\d{1,2}:\d{2}"
     if "-->" in raw:
         rows=[]
@@ -986,42 +1044,34 @@ def import_caption_text(raw):
     return format_transcript(rows) if rows else clean_transcript_text(raw)
 
 
+@st.dialog("Importer depuis YouTube")
 def caption_rescue(vid):
     item=st.session_state.get("current") or {}
     if (not vid or item.get("id")!=vid or (item.get("transcript") or "").strip()
         or st.session_state.get("analysis_job")):
         return
-    with st.expander("Transcription manquante · Importer depuis YouTube"):
-        st.text(item.get("title") or vid)
-        if item.get("transcript_note"):st.text(item["transcript_note"])
-        st.markdown(f"[Ouvrir cette vidéo sur YouTube]({watch_url(vid)})")
-        st.caption("Dans la description, ouvrez Afficher la transcription. Choisissez le français si disponible et copiez le texte avec les horaires.")
-        pasted=st.text_area("Transcription à coller",key="paste_"+vid,height=120)
-        source=st.file_uploader("Ou sélectionnez un fichier de sous-titres",type=["vtt","srt","txt"],key="subs_"+vid)
-        fr=st.checkbox("Ponctuer automatiquement le texte français",value=True,key="punct_"+vid)
-        if st.button("Importer et sauvegarder",key="import_"+vid):
-            try:
-                raw=source.getvalue().decode("utf-8-sig") if source else pasted
-                text=import_caption_text(raw)
-                if not text.strip() or len(text)>4000000:
-                    st.error("Texte vide, illisible ou trop long.")
-                    return
-                current=next((x for x in load_library() if x["id"]==vid),None)
-                if not current or (current.get("transcript") or "").strip() or current.get("transcript_manual"):
-                    st.warning("Fiche absente ou déjà complétée. Rouvrez la vidéo depuis la bibliothèque.")
-                    return
-                current=copy.deepcopy(current)
-                if fr:
-                    current["language"]="fr"
-                    text=punctuate_transcript(text,"fr")
-                current["transcript_note"]="Import manuel"
-                status={"lock":threading.Lock(),"text":"Import de la transcription…"}
-                future=analysis_pool().submit(transcript_edit_worker,vid,current,status,text,str(time.time_ns()),"save")
-                st.session_state["analysis_job"]={"id":vid,"status":status,"future":future,"kind":"transcript_edit"}
-            except UnicodeDecodeError:
-                st.error("Utilisez un fichier UTF-8 ou collez le texte.")
-                return
-            st.rerun()
+    st.markdown(f"[Ouvrir cette vidéo sur YouTube]({watch_url(vid)})")
+    raw=st.text_area("Transcription à coller",key="paste_"+vid,height=180)
+    if st.button("Importer et sauvegarder",key="import_"+vid,disabled=not raw.strip()):
+        text=import_caption_text(raw) if len(raw)<=12000000 else ""
+        if text.strip() and not caption_coverage(text,item.get("duration")):
+            st.warning("Transcription incomplète ou sans horaires. Collez le texte intégral avec les horaires.")
+            return
+        if not text.strip() or len(text)>4000000:
+            st.warning("Vérifiez le texte collé.")
+            return
+        current=next((x for x in load_library() if x["id"]==vid),None)
+        if not current or (current.get("transcript") or "").strip() or current.get("transcript_manual"):
+            st.warning("Fiche absente ou déjà complétée. Rouvrez la vidéo depuis la bibliothèque.")
+            return
+        current=copy.deepcopy(current)
+        current["language"]="fr"
+        text=punctuate_transcript(text,"fr")
+        current["transcript_note"]="Import manuel"
+        status={"lock":threading.Lock(),"text":"Import de la transcription…"}
+        future=analysis_pool().submit(transcript_edit_worker,vid,current,status,text,str(time.time_ns()),"save")
+        st.session_state["analysis_job"]={"id":vid,"status":status,"future":future,"kind":"transcript_edit"}
+        st.rerun()
 
 
 def ytdlp_french_subtitles(vid):
@@ -1075,13 +1125,20 @@ def ytdlp_french_subtitles(vid):
 def enrich_transcript(record: dict, force_browser: bool = False):
     # Selenium est la méthode principale ; l'API reste un secours facultatif.
     data = browser_subtitles(record["id"])
+    duration=record.get("duration") or data.get("duration")
     found = data.get("transcript", "")
+    if not caption_coverage(found,duration):
+        found=""
     api_note = ""
+    if duration and not record.get("duration"):
+        record["duration"]=duration_seconds(duration)
     if not found and not force_browser:
         found, lang, api_note = api_subtitles(record["id"])
+        if not caption_coverage(found,duration):
+            found=""
         if not found or not (lang or "").lower().startswith("fr"):
             french,code,note=ytdlp_french_subtitles(record["id"])
-            if french:
+            if french and caption_coverage(french,duration):
                 found,lang,api_note=french,code,note
             elif not found:
                 api_note=" · ".join(filter(None,[api_note,note]))
@@ -6130,6 +6187,8 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
         f'<button type="button" class="transcript-btn transcript-primary" data-transcript-action="save"{" disabled" if not transcript.strip() else ""}>Sauvegarder</button>'
         f'{punct_button}'
         '<button type="button" id="transcript-find-toggle" class="transcript-btn" aria-expanded="false" aria-controls="transcript-find-panel">Rechercher / remplacer</button>')
+    if vid and not preview and not transcript.strip():
+        controls+=f'<button type="button" class="transcript-btn" id="caption-import" data-video="{safe(vid)}">Importer depuis YouTube</button>'
     edit_status="Transcription sauvegardée · Personnes actualisées." if record.get("transcript_edit_nonce") else ""
     toolbar=(f'<div class="transcript-toolbar">{controls}{download}'
              f'<span id="transcript-status" role="status">{safe(edit_status)}</span></div>')
@@ -6156,10 +6215,6 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
                      f'<pre id="transcript-editable" class="transcript" contenteditable="{ "false" if preview else "plaintext-only" }" '
                      f'role="textbox" aria-label="Transcription modifiable" aria-multiline="true" spellcheck="false" '
                      f'data-identity-pattern="{safe(identity_pattern)}" data-placeholder="Transcription non disponible.">{timed_transcript_markup(transcript,identity_pattern)}</pre>')
-    if not transcript and record.get("transcript_note"):
-        note=strip_ocr_diagnostics(record["transcript_note"])
-        if note:
-            transcript_html=transcript_html.replace('<pre id="transcript-editable"',f'<p class="warning">{safe(note)} · Cliquez sur Analyser pour réessayer ou collez le texte ci-dessous et cliquez sur Sauvegarder.</p><pre id="transcript-editable"',1)
     transcript_html+='</div>'
     transcript_html+=(f'<textarea id="transcript-editor" class="transcript-editor" aria-label="Modifier la transcription" '
                       f'data-edit-nonce="{safe(record.get("transcript_edit_nonce",""))}" spellcheck="false" hidden>{safe(transcript)}</textarea>')
@@ -7091,6 +7146,13 @@ document.addEventListener('keydown',event=>{
     event.preventDefault();replaceTranscriptFind();
   }
 });
+document.addEventListener('click',event=>{
+  const button=event.target.closest?.('#caption-import');
+  if(!button || button.dataset.video!==displayedId || pendingTranscriptNonce)return;
+  const trigger=window.parent.document.querySelector('.st-key-caption_import_trigger button');
+  if(trigger && !trigger.disabled)trigger.click();
+  else updateTranscriptControls("Import indisponible pendant l’analyse.");
+});
 function sendTranscript(mode){
   const editor=document.getElementById('transcript-editor');
   const status=document.getElementById('transcript-status');
@@ -7649,7 +7711,7 @@ def analysis_worker(vid,existing,status):
         # télécharger de texte ni refaire les vérifications en ligne.
         record=copy.deepcopy(existing)
         if not any((record.get(k) or "").strip() for k in ("transcript","transcript_manual","transcript_original")):
-            stage("Nouvelle tentative de récupération de la transcription…")
+            stage("Lecture de la transcription YouTube et vérification des horaires…")
             enrich_transcript(record)
             if record.get("transcript"):
                 record["transcript_original"]=clean_transcript_text(record["transcript"])
@@ -9338,7 +9400,9 @@ def main():
         st.caption(st.session_state["discovery_error"])
     if st.session_state.get("analysis_input_error") and not preview_id:
         st.error(st.session_state["analysis_input_error"])
-    caption_rescue(preview_id)
+    st.markdown("<style>.st-key-caption_import_trigger{display:none!important}</style>",unsafe_allow_html=True)
+    if st.button("Ouvrir la fenêtre d’import",key="caption_import_trigger",disabled=bool(st.session_state.get("analysis_job"))):
+        caption_rescue(preview_id)
     # Le lecteur est un composant invariant, hors du fragment de résultats.
     # Son srcdoc ne change pas lorsque l'analyse se termine.
     progress_slot=st.container(key="analysis_progress_slot")
