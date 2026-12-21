@@ -65,7 +65,7 @@ def github_state():
     return {"target":None,"base":None,"error":"","checked":False,"pending":None}
 
 GH_STATE=github_state()
-GH_TOKEN=""
+
 
 def git_excel_id(content):
     # Identifiant de fichier attendu par l'API Contents de GitHub.
@@ -73,83 +73,103 @@ def git_excel_id(content):
 
 
 def configure_excel_backup():
-    global GH_TOKEN
     with LIBRARY_EXPORT_LOCK:
+        s=GH_STATE
         try:
             cfg=st.secrets.get("github",{})
         except Exception:
             cfg={}
-        if not cfg:
-            return
         repo=str(cfg.get("repo","")).strip()
         branch=str(cfg.get("branch","main")).strip()
         token=str(cfg.get("token","")).strip()
-        if not token or not branch or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+",repo):
-            GH_STATE["error"]="Configuration GitHub incomplète. Vérifiez repo, branch et token."
+        if (repo.lower(),branch)!=("mdlvgn/youtube","main") or not token:
+            s.update(token="",error="Vérifiez les Secrets [github] du site (repo mdlvgn/youtube, branch main, token).")
             return
-        target=(repo,branch)
-        if GH_STATE["target"]!=target:
-            GH_STATE.update(target=target,base=None,error="",checked=False,pending=None)
-            if LIBRARY_XLSX.exists():
-                GH_STATE["base"]=git_excel_id(LIBRARY_XLSX.read_bytes())
-        GH_TOKEN=token
-        if not GH_STATE["checked"] and LIBRARY_XLSX.exists():
-            sync_excel_backup()
+        if s.get("token")!=token:
+            s.update(token=token,target=(repo,branch),checked=False)
+        if not s["checked"]:
+            sync_excel_backup(startup=True)
 
 
-def sync_excel_backup():
+def sync_excel_backup(startup=False):
+    from io import BytesIO
     with LIBRARY_EXPORT_LOCK:
-        state=GH_STATE
-        if not GH_TOKEN or not state["target"]:
+        s=GH_STATE
+        if not s.get("token"):
             return
-        repo,branch=state["target"]
+        repo,branch=s["target"]
         url=f"https://api.github.com/repos/{repo}/contents/eclaireur_bibliotheque.xlsx"
-        headers={"Authorization":"Bearer "+GH_TOKEN,"Accept":"application/vnd.github+json",
-                 "Cache-Control":"no-cache"}
-        state["checked"]=True
+        headers={"Authorization":"Bearer "+s["token"],"Cache-Control":"no-cache"}
+        def fetch():
+            r=requests.get(url,params={"ref":branch},headers={**headers,"Accept":"application/vnd.github.raw+json"},
+                           timeout=(6,45),allow_redirects=False)
+            if r.status_code!=200:
+                raise RuntimeError(f"Lecture GitHub impossible (HTTP {r.status_code}).")
+            return r.content
+        s.update(checked=True,error="Vérification en cours…",verified=None)
         try:
-            raw=LIBRARY_XLSX.read_bytes()
-            current=git_excel_id(raw)
-            response=requests.get(url,params={"ref":branch},headers=headers,
-                                  timeout=(5,20),allow_redirects=False)
-            if response.status_code!=200:
-                state["error"]=f"Lecture GitHub impossible (HTTP {response.status_code}). Vérifiez le dépôt, la branche, le fichier et les droits."
-                return
-            remote=response.json().get("sha")
-            if not remote:
-                state["error"]="Version GitHub illisible. Envoi interrompu."
-                return
-            if remote!=current:
-                if remote not in (state["base"],state["pending"]):
-                    state["error"]="Conflit de versions. GitHub a un classeur différent. Envoi bloqué pour préserver le fichier distant. Vérifiez la branche et le classeur du dépôt avant tout redémarrage."
-                    return
-                state["base"]=remote
-                state["pending"]=current
-                payload={"message":"Éclaireur · Mise à jour de la bibliothèque","branch":branch,
-                         "sha":remote,"content":base64.b64encode(raw).decode("ascii")}
+            raw=LIBRARY_XLSX.read_bytes() if LIBRARY_XLSX.exists() else None
+            remote=fetch()
+            sha=git_excel_id(remote)
+            if startup and raw!=remote:
+                rows=read_excel_records(BytesIO(remote))
+                local=read_excel_records(BytesIO(raw)) if raw else []
+                by_id={r["id"]:r for r in rows}
+                if any(by_id.get(r["id"])!=r for r in local):
+                    raise RuntimeError(f"Conflit au démarrage. GitHub contient {len(rows)} fiches, la copie locale {len(local)}. Aucun écrasement.")
+                if raw:
+                    with tempfile.NamedTemporaryFile(dir=LIBRARY_XLSX.parent,suffix=".bak",delete=False) as archive:
+                        archive.write(raw)
+                with tempfile.NamedTemporaryFile(dir=LIBRARY_XLSX.parent,suffix=".xlsx",delete=False) as tmp:
+                    tmp.write(remote)
+                os.replace(tmp.name,LIBRARY_XLSX)
+                raw=remote
+            if raw!=remote:
+                if sha not in (s["base"],s["pending"]):
+                    raise RuntimeError("Conflit avec le fichier sur GitHub. Envoi interrompu.")
+                count=len(read_excel_records(BytesIO(raw)))
+                s.update(base=sha,pending=git_excel_id(raw))
+                payload={"message":f"Éclaireur · {count} vidéos","branch":branch,"sha":sha,
+                         "content":base64.b64encode(raw).decode("ascii")}
                 response=requests.put(url,headers=headers,json=payload,timeout=(6,60),allow_redirects=False)
                 if response.status_code!=200:
-                    state["error"]=f"Écriture GitHub refusée (HTTP {response.status_code}). Vérifiez les droits et la protection de la branche."
-                    return
-                if response.json()["content"]["sha"]!=current:
-                    state["error"]="Version enregistrée non confirmée par GitHub."
-                    return
-            state.update(base=current,pending=None,error="")
-        except Exception:
-            state["error"]="Sauvegarde GitHub non confirmée. Vérifiez la connexion puis réessayez."
+                    raise RuntimeError(f"Écriture refusée (HTTP {response.status_code}). Vérifiez Contents → Read and write et les règles de branche.")
+                remote=fetch()
+                if remote!=raw:
+                    raise RuntimeError("Le fichier relu sur GitHub diffère de la sauvegarde. Réessayez la vérification.")
+            count=len(read_excel_records(BytesIO(remote)))
+            sha=git_excel_id(remote)
+            s.update(base=sha,pending=None,error="",verified=sha,count=count,
+                     verified_time=datetime.utcnow().strftime("%H:%M:%S UTC"))
+        except RuntimeError as err:
+            s["error"]=str(err) if str(err).startswith(("Lecture GitHub","Conflit","Écriture refusée","Le fichier relu")) else "Erreur de synchronisation."
+        except Exception as exc:
+            s["error"]=f"Vérification impossible ({type(exc).__name__}). Ne redémarrez pas le site."
 
 
-@st.fragment(run_every=10.0)
+@st.fragment(run_every=5.0)
 def github_indicator():
-    if GH_STATE["error"]:
-        st.warning("GitHub non synchronisé. "+GH_STATE["error"])
-        if GH_TOKEN and st.button("Réessayer la synchronisation GitHub"):
-            sync_excel_backup()
-            st.rerun()
-    elif GH_TOKEN and GH_STATE["checked"]:
-        st.caption("🟢 Dernière sauvegarde Excel confirmée sur GitHub")
-    else:
-        st.caption("Sauvegarde Excel locale uniquement · GitHub non configuré")
+    s=GH_STATE
+    if not LIBRARY_EXPORT_LOCK.acquire(blocking=False):
+        st.caption("Enregistrement en cours…")
+        return
+    try:
+        try:
+            local=git_excel_id(LIBRARY_XLSX.read_bytes())
+        except OSError:
+            local=None
+        if s.get("error"):
+            st.warning("GitHub non confirmé · "+s["error"])
+        elif local and s.get("verified")==local:
+            st.caption(f"🟢 GitHub · {s['count']} vidéos vérifiées sur main · {s['verified_time']} · {local[:8]}")
+        else:
+            st.warning("Copie locale non confirmée sur GitHub. Ne redémarrez pas.")
+        if s.get("token") and (s.get("error") or not local or local!=s.get("verified")):
+            if st.button("Réessayer la synchronisation GitHub"):
+                sync_excel_backup(startup=s["base"] is None)
+                st.rerun()
+    finally:
+        LIBRARY_EXPORT_LOCK.release()
 
 
 ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
@@ -8962,6 +8982,9 @@ def sync_playback_video(vid):
 
 def main():
     configure_excel_backup()
+    if GH_STATE["base"] is None:
+        github_indicator()
+        return
     restore_playback_video()
     st.session_state.setdefault("current", None)
     st.session_state.setdefault("revision", 0)
@@ -8987,6 +9010,8 @@ def main():
     except Exception as exc:
         st.error(f"Bibliothèque Excel indisponible. Fermez Excel et vérifiez le dossier du script. {exc}")
         return
+    if not GH_STATE.get("error") and GH_STATE.get("verified")!=git_excel_id(LIBRARY_XLSX.read_bytes()):
+        sync_excel_backup()
     github_indicator()
     pending_save=st.session_state.get("excel_pending")
     if pending_save:
