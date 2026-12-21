@@ -234,6 +234,8 @@ button[kind="primary"],button[data-testid="stBaseButton-primary"],
 button[kind="primary"] *,[data-testid="stFormSubmitButton"] button * {color:#111726!important;}
 [data-testid="stExpander"] summary {color:var(--ink)!important;}
 hr {border-color:var(--edge)!important;}
+.st-key-library_dice button{min-width:32px!important;padding:0!important;height:40px}
+.st-key-library_dice button p{font-size:1.35rem!important}
 .brand{display:flex;align-items:center;gap:12px;font-size:1.28rem;font-weight:750;letter-spacing:-.04em}
 .gh-note{margin-left:18px;font-size:.84rem;letter-spacing:normal;font-weight:400;color:#a2afc3;line-height:1.35}
 @media(max-width:950px){.brand{flex-wrap:wrap;row-gap:2px}.gh-note{margin-left:0;font-size:.75rem}}
@@ -9023,6 +9025,7 @@ def refresh_saved_ocr():
 
 
 def go_library():
+    clear_dice()
     st.session_state["page"]="Bibliothèque"
     st.session_state["discovery_waiting"]=False
     st.session_state.pop("discovery_pending",None)
@@ -9446,11 +9449,73 @@ def filter_library(library,query,positions=None):
     return [r for r in library if r["id"] in matches],matches
 
 
+def open_library_item(item):
+    clear_dice()
+    # L'ouverture repose uniquement sur la fiche locale.
+    cancel_discovery_wait()
+    st.session_state["analysis_error"]=""
+    st.session_state["analysis_input_error"]=""
+    set_current(item,restore=True)
+    st.session_state["video_url"]=watch_url(item["id"])
+    st.rerun()
+
+
+def clear_dice():
+    for key in ("dice_pending","dice_id"):
+        st.session_state.pop(key,None)
+
+
+def pick_unseen(library,positions,previous=None):
+    if not positions:
+        return None
+    pool=[row for row in library if row["id"] in positions and not is_seen(row["id"],positions)]
+    if not pool:
+        return None
+    return random.choice([row for row in pool if row["id"]!=previous] or pool)
+
+
+def show_dice(library,positions):
+    if not positions:
+        clear_dice()
+        st.info("Impossible de vérifier les vidéos déjà vues dans ce navigateur.")
+        return
+    previous=st.session_state.get("dice_id")
+    if st.session_state.pop("dice_pending",False):
+        item=pick_unseen(library,positions,previous)
+        if not item:
+            clear_dice()
+            st.info("Toutes les vidéos sont déjà marquées « Déjà vu ».")
+            return
+        st.session_state["dice_id"]=item["id"]
+    else:
+        item=next((x for x in library if x["id"]==previous and not is_seen(previous,positions)),None)
+        if not item:
+            clear_dice()
+            return
+    with st.container(border=True):
+        image,description,actions=st.columns([1.3,3,1.4],vertical_alignment="center")
+        with image:
+            st.image(f'https://i.ytimg.com/vi/{item["id"]}/mqdefault.jpg',use_container_width=True)
+        with description:
+            st.caption("🎲 Suggestion de la bibliothèque")
+            st.markdown(f'<div class="paper-title">{safe(item.get("title") or "Vidéo YouTube")}</div>'
+                        f'<div class="paper-meta">{safe(item.get("channel",""))}</div>'+library_dates_html(item),unsafe_allow_html=True)
+        with actions:
+            if st.button("Ouvrir",key="dice_open_"+item["id"],type="primary",use_container_width=True):
+                open_library_item(item)
+            st.button("Fermer",key="dice_close",on_click=clear_dice,use_container_width=True)
+
+
 def render_library(library):
     if "video_url" in st.session_state:
         st.session_state["video_url"]=st.session_state["video_url"]
-    header,sorting=st.columns([4,1.6],vertical_alignment="center")
+    header,dice,sorting=st.columns([3.74,.26,1.6],vertical_alignment="center")
     with header:st.title("Ma bibliothèque")
+    with dice:
+        if st.button("🎲",key="library_dice",help="Proposer une vidéo non marquée « Déjà vu »",disabled=not library,use_container_width=True):
+            st.session_state["dice_pending"]=True
+    if not library:
+        clear_dice()
     with sorting:
         mode=st.selectbox("Trier la bibliothèque",["Dernière modification","Première modification","Transcription • 0 en premier",*WATCH_SORTS,*LIBRARY_DATE_SORTS,"Siècles croissants","Siècles décroissants"],
                           key="library_sort_mode",label_visibility="collapsed")
@@ -9464,11 +9529,14 @@ def render_library(library):
         placeholder="Titre, chaîne, date, personne, transcription ou « déjà vu »…",key="library_query",
         help="Combinez une chaîne, une date et des mots, par exemple Free Documentary 2025. Les dates de la vidéo et de mise en ligne sont recherchées (12 janvier 2025 ou 12/01/2025). Utilisez « Louis XIV » pour une expression exacte. Accents et majuscules ignorés.")
     positions=None
-    if library and (mode in WATCH_SORTS or re.search(seen_pattern,query,re.I)):
+    drawing=st.session_state.get("dice_pending") or st.session_state.get("dice_id")
+    if library and (drawing or mode in WATCH_SORTS or re.search(seen_pattern,query,re.I)):
         positions=library_positions(library)
         if positions is None:
             st.caption("Chargement des positions de lecture de ce navigateur…")
             return
+    if drawing:
+        show_dice(library,positions)
     filtered,matches=filter_library(library,query,positions)
     if library_search_text(query):
         if filtered:
@@ -9504,13 +9572,7 @@ def render_library(library):
                 if completed:st.caption(completed)
             with actions:
                 if st.button("Ouvrir", key=f'open_{item["id"]}', use_container_width=True):
-                    # L'ouverture repose uniquement sur la fiche locale.
-                    cancel_discovery_wait()
-                    st.session_state["analysis_error"]=""
-                    st.session_state["analysis_input_error"]=""
-                    set_current(item,restore=True)
-                    st.session_state["video_url"]=watch_url(item["id"])
-                    st.rerun()
+                    open_library_item(item)
                 if st.button("Supprimer", key=f'delete_{item["id"]}', use_container_width=True,
                              disabled=(st.session_state.get("analysis_job") or {}).get("id")==item["id"]):
                     try:remove_record(item["id"])
