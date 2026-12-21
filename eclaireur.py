@@ -2988,7 +2988,32 @@ def remove_record(vid):
     with LIBRARY_EXPORT_LOCK:
         export_library_excel([r for r in load_library() if r["id"]!=vid])
 
-def export_library_excel(records, destination=None):
+CLEANUP_TAG="eclaireur-v10-under-900s"
+
+def cleanup_already_done(path):
+    if not path.exists():
+        return False
+    from zipfile import ZipFile
+    with ZipFile(path) as book:
+        return ("docProps/core.xml" in book.namelist() and
+                CLEANUP_TAG.encode() in book.read("docProps/core.xml"))
+
+
+def cleanup_short_videos():
+    """Nettoyage ponctuel, uniquement après confirmation de la copie distante."""
+    with LIBRARY_EXPORT_LOCK:
+        if cleanup_already_done(LIBRARY_XLSX):
+            return None
+        if GH_STATE.get("error") or GH_STATE.get("verified")!=git_excel_id(LIBRARY_XLSX.read_bytes()):
+            raise ValueError("Nettoyage suspendu. Vérifiez la synchronisation GitHub.")
+        records=load_library()
+        kept=[r for r in records if not 0 < duration_seconds(r.get("duration")) < 900]
+        removed=len(records)-len(kept)
+        export_library_excel(kept,mark_cleanup=True)
+        return removed
+
+
+def export_library_excel(records, destination=None, *, mark_cleanup=False):
     """Classeur autonome. Les feuilles visibles sont régénérées depuis les fiches complètes."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -2999,6 +3024,8 @@ def export_library_excel(records, destination=None):
     dictionary_rows=read_dictionary_rows(destination)
     professions=read_professions(destination)
     wb=Workbook()
+    if mark_cleanup or cleanup_already_done(destination):
+        wb.properties.keywords=CLEANUP_TAG
     wb.remove(wb.active)
     row_counters={}
     def sheet(name, headers, widths):
@@ -3037,7 +3064,7 @@ def export_library_excel(records, destination=None):
     def chunks(text):
         text=str(text or "")
         return [text[i:i+30000] for i in range(0,len(text),30000)] or [""]
-    videos=sheet("Vidéos",["ID vidéo","Titre","Chaîne","Date de référence","Mise en ligne","Lien YouTube","Enregistrée le","Période historique","Dates du personnage du titre"],[16,65,28,21,21,45,24,24,29])
+    videos=sheet("Vidéos",["ID vidéo","Titre","Chaîne","Date de référence","Mise en ligne","Lien YouTube","Enregistrée le","Période historique","Dates du personnage du titre","Durée"],[16,65,28,21,21,45,24,24,29,16])
     persons=sheet("Personnes",["ID vidéo","Nom","Fonction","Extrait","Horodatage","Lien vidéo","Recherche Google","Naissance","Décès","Source dates"],[16,30,30,80,17,48,40,22,22,45])
     keys=sheet("Mots-clés",["ID vidéo","Mot-clé","Occurrences","Hashtag"],[16,38,16,14])
     papers=sheet("Publications",["ID vidéo","Période","Titre","Auteurs","Date","Revue","DOI"],[16,19,70,42,18,35,48])
@@ -3062,6 +3089,10 @@ def export_library_excel(records, destination=None):
         period=historical_period_data(record,displayed)
         add(videos,[vid,record.get("title",""),record.get("channel",""),excel_date(record.get("date")),
                     excel_date(record.get("upload_date") or (record.get("date") if record.get("date_source")=="upload" else "")),url,saved,period.get("label",""),period.get("dates","")],{6:url})
+        seconds=duration_seconds(record.get("duration"))
+        if seconds:
+            duration_cell=videos.cell(row_counters["Vidéos"],10,seconds/86400)
+            duration_cell.number_format="[hh]:mm:ss"
         for person in displayed:
             name=str(person.get("name",""))
             google=person_google_url(person)
@@ -9053,6 +9084,12 @@ def main():
             ensure_dictionary_sheet()
             refresh_dictionary()
             refresh_saved_ocr()
+            if GH_STATE.get("error"):
+                github_indicator()
+                return
+            removed=cleanup_short_videos()
+            if removed is not None:
+                st.info(f"Nettoyage terminé dans le classeur local · {removed} vidéo(s) de moins de 15 minutes supprimée(s).")
             st.session_state["ocr_refresh_version"]=version
         else:
             refresh_dictionary()
