@@ -85,17 +85,7 @@ CSS = """
 [data-testid="stMainBlockContainer"] {padding-top:0.65rem!important;}
 [data-testid="stVerticalBlock"] {gap:0.4rem;}
 [data-testid="stHorizontalBlock"] {gap:0.65rem;}
-[data-testid="stHeader"] {
-    display: none !important;
-}
-
-[data-testid="stMainBlockContainer"] {
-    padding-top: 1.5rem !important;
-}
-
-.block-container {
-    padding-top: 1.5rem !important;
-}
+[data-testid="stHeader"] {display:none!important;}
 h1,h2,h3,h4,p,label,[data-testid="stMarkdownContainer"] {color:var(--ink);}
 h1,h2,h3 {letter-spacing:-.035em;}
 h1 {font-size:clamp(2rem,4vw,3rem)!important;margin:0;}
@@ -7364,16 +7354,27 @@ def analysis_worker(vid,existing,status):
     def stage(label):
         with status["lock"]:
             status.update(text=label,progress_detail="",progress_done=None,progress_total=None)
-    if existing is None:
+    if existing is None or existing.get("discovery_pending_analysis"):
         stage("Métadonnées et transcription YouTube…")
         record,notes=metadata(vid)
+        if existing:
+            fresh=record
+            record=copy.deepcopy(existing)
+            record.pop("discovery_pending_analysis",None)
+            for key,value in fresh.items():
+                if value and (not record.get(key) or (key=="title" and fresh.get("source"))):
+                    record[key]=value
         record["metadata_note"]=" ".join(notes)
-        enrich_transcript(record)
+        if not (record.get("transcript") or record.get("transcript_manual")):
+            enrich_transcript(record)
     else:
         # La dernière transcription enregistrée reste la source de vérité.
         # Réappliquer les règles locales aux deux transcriptions, sans
         # télécharger de texte ni refaire les vérifications en ligne.
         record=copy.deepcopy(existing)
+        if not (record.get("transcript") or record.get("transcript_manual") or record.get("transcript_original")):
+            stage("Nouvelle tentative de récupération de la transcription…")
+            enrich_transcript(record)
         stage("Actualisation des personnes mentionnées…")
         for field in ("people_signature","verified_person_details","verified_people","verification_signature","verification_note"):
             record.pop(field,None)
@@ -8401,6 +8402,17 @@ def submit_video_ocr(full=False):
     st.session_state["analysis_job"] = {"id": vid, "status": status, "future": future, "kind": "ocr_full" if full else "ocr_test"}
 
 
+def save_discovery(item):
+    """Version site : conserver la découverte avant toute analyse."""
+    with LIBRARY_EXPORT_LOCK:
+        if any(row["id"] == item["id"] for row in load_library()):
+            return
+        record = new_record(item["id"])
+        record.update(title=item.get("title") or record["title"],
+                      channel=item.get("channel") or "", discovery_pending_analysis=True)
+        save_record(record)
+
+
 def apply_discovered_video(item):
     st.session_state["page"]="Explorer"
     st.session_state["video_url"]=watch_url(item["id"])
@@ -8408,6 +8420,10 @@ def apply_discovered_video(item):
     st.session_state["discovery_seen"]=(st.session_state.get("discovery_seen",[])+[item["id"]])[-240:]
     st.session_state["discovery_waiting"]=False
     st.session_state["discovery_error"]=""
+    try:
+        save_discovery(item)
+    except Exception as exc:
+        st.session_state["discovery_error"]=f"Vidéo non enregistrée dans Excel ({type(exc).__name__}). Cliquez sur Analyser pour tenter de la sauvegarder."
 
 
 def discovery_choice(library,rows):
@@ -8678,6 +8694,7 @@ def main():
     pending=st.session_state.pop("discovery_pending",None)
     if pending and st.session_state.page=="Explorer":
         apply_discovered_video(pending)
+        library=load_library()
     brand, nav = st.columns([3, 2], vertical_alignment="center")
     with brand:
         st.markdown('<div class="brand"><span class="brand-icon">◈</span> Éclaireur</div>', unsafe_allow_html=True)
