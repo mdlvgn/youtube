@@ -8872,6 +8872,11 @@ def library_saved_people_count(fields,dictionary_revision=None):
     return len(display_people(fields))
 
 
+@lru_cache(maxsize=256)
+def library_transcript_count(text):
+    return len(strip_ocr_diagnostics(clean_transcript_text(text)).splitlines())
+
+
 def library_card_caption(record):
     # Le texte OCR n'est pas nécessaire : ses personnes ont déjà été importées
     # au moment de la sauvegarde et du rafraîchissement du classeur.
@@ -8885,7 +8890,11 @@ def library_card_caption(record):
         people_label="Noms disponibles dans la fiche"
     publications=sum(len(record.get(key) or []) if isinstance(record.get(key),list) else 0
                      for key in ("recent","older"))
-    return f"{people_label} · {publications} publication(s)"
+    keywords=len(display_keywords(record))
+    segments=library_transcript_count(record.get("transcript") or "")
+    ocr=sum(1 for line in ocr_record_text(record).splitlines() if line.strip())
+    return (f"{people_label} · {publications} publication(s)  \n"
+            f"Mots-clés • {keywords}　 Transcription • {segments}　 OCR • {ocr}")
 
 
 def library_period_data(record):
@@ -8913,6 +8922,8 @@ def sorted_library_items(library,mode):
     # La date saved_at est celle de modification réelle de la fiche.
     items=sorted(library,key=lambda r:str(r.get("saved_at") or r.get("analysis_finished_at") or ""),reverse=True)
     if mode=="Dernière modification":return items
+    if mode=="Transcription • 0 en premier":
+        return sorted(items,key=lambda row:library_transcript_count(row.get("transcript") or "")>0)
     if mode=="Première modification":
         def oldest_first(row):
             stamp=row.get("saved_at") or row.get("analysis_finished_at") or ""
@@ -9213,7 +9224,7 @@ def render_library(library):
     header,sorting=st.columns([4,1.6],vertical_alignment="center")
     with header:st.title("Ma bibliothèque")
     with sorting:
-        mode=st.selectbox("Trier la bibliothèque",["Dernière modification","Première modification",*LIBRARY_DATE_SORTS,"Siècles croissants","Siècles décroissants"],
+        mode=st.selectbox("Trier la bibliothèque",["Dernière modification","Première modification","Transcription • 0 en premier",*LIBRARY_DATE_SORTS,"Siècles croissants","Siècles décroissants"],
                           key="library_sort_mode",label_visibility="collapsed")
     if st.session_state.get("library_save_notice"):
         st.warning(st.session_state["library_save_notice"])
