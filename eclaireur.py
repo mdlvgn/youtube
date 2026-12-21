@@ -957,8 +957,75 @@ def punctuate_transcript(text, language=""):
     return result if cue.findall(result)==cue.findall(text) else text
 
 
+def import_caption_text(raw):
+    raw=raw.lstrip("\ufeff").replace("\r\n","\n").replace("\r","\n").strip()
+    if not raw:return ""
+    cue=r"(?:\d{1,3}:)?\d{1,2}:\d{2}"
+    if "-->" in raw:
+        rows=[]
+        previous=[]
+        for block in re.split(r"\n[ \t]*\n",raw):
+            match=re.search(r"(?m)^("+cue+r")[.,]\d+\s*-->[^\n]*\n",block)
+            if not match:continue
+            lines=[html.unescape(re.sub(r"<[^>]*>","",line)).strip() for line in block[match.end():].splitlines()]
+            lines=[line for line in lines if line]
+            fresh=lines
+            if raw.startswith("WEBVTT") and previous and lines and lines[0]==previous[-1]:
+                fresh=lines[1:]
+            previous=lines
+            if fresh:rows.append(dict(t=match[1],v=" ".join(fresh)))
+        return format_transcript(rows)
+    rows=[]
+    for line in raw.splitlines():
+        line=line.strip()
+        stamp=re.match(r"^\[?("+cue+r")\]?(?:\s+|$)(.*)$",line)
+        if stamp:
+            rows.append(dict(t=stamp[1],v=stamp[2]))
+        elif rows and line:
+            rows[-1]["v"]=(rows[-1]["v"]+" "+line).strip()
+    return format_transcript(rows) if rows else clean_transcript_text(raw)
+
+
+def caption_rescue(vid):
+    item=st.session_state.get("current") or {}
+    if (not vid or item.get("id")!=vid or (item.get("transcript") or "").strip()
+        or st.session_state.get("analysis_job")):
+        return
+    with st.expander("Transcription manquante · Importer depuis YouTube"):
+        st.text(item.get("title") or vid)
+        if item.get("transcript_note"):st.text(item["transcript_note"])
+        st.markdown(f"[Ouvrir cette vidéo sur YouTube]({watch_url(vid)})")
+        st.caption("Dans la description, ouvrez Afficher la transcription. Choisissez le français si disponible et copiez le texte avec les horaires.")
+        pasted=st.text_area("Transcription à coller",key="paste_"+vid,height=120)
+        source=st.file_uploader("Ou sélectionnez un fichier de sous-titres",type=["vtt","srt","txt"],key="subs_"+vid)
+        fr=st.checkbox("Ponctuer automatiquement le texte français",value=True,key="punct_"+vid)
+        if st.button("Importer et sauvegarder",key="import_"+vid):
+            try:
+                raw=source.getvalue().decode("utf-8-sig") if source else pasted
+                text=import_caption_text(raw)
+                if not text.strip() or len(text)>4000000:
+                    st.error("Texte vide, illisible ou trop long.")
+                    return
+                current=next((x for x in load_library() if x["id"]==vid),None)
+                if not current or (current.get("transcript") or "").strip() or current.get("transcript_manual"):
+                    st.warning("Fiche absente ou déjà complétée. Rouvrez la vidéo depuis la bibliothèque.")
+                    return
+                current=copy.deepcopy(current)
+                if fr:
+                    current["language"]="fr"
+                    text=punctuate_transcript(text,"fr")
+                current["transcript_note"]="Import manuel"
+                status={"lock":threading.Lock(),"text":"Import de la transcription…"}
+                future=analysis_pool().submit(transcript_edit_worker,vid,current,status,text,str(time.time_ns()),"save")
+                st.session_state["analysis_job"]={"id":vid,"status":status,"future":future,"kind":"transcript_edit"}
+            except UnicodeDecodeError:
+                st.error("Utilisez un fichier UTF-8 ou collez le texte.")
+                return
+            st.rerun()
+
+
 def ytdlp_french_subtitles(vid):
-    """Lire les pistes françaises JSON3 sans télécharger le flux vidéo."""
+    """Lire les pistes françaises JSON3 ou WebVTT sans télécharger le flux vidéo."""
     try:
         from yt_dlp import YoutubeDL
         with YoutubeDL(dict(quiet=True,no_warnings=True,skip_download=True,noplaylist=True,
@@ -974,12 +1041,19 @@ def ytdlp_french_subtitles(vid):
                     for fmt in tracks[lang]:
                         url=fmt.get("url","")
                         parsed=urlsplit(url)
-                        if (fmt.get("ext")!="json3" or parsed.scheme!="https" or
+                        if (fmt.get("ext") not in ("json3","vtt") or parsed.scheme!="https" or
                             parsed.hostname not in YOUTUBE_HOSTS):
                             continue
                         try:
                             with ydl.urlopen(url) as response:
-                                data=json.loads(response.read(12000000))
+                                payload=response.read(12000000)
+                            if fmt["ext"]=="vtt":
+                                text=import_caption_text(payload.decode("utf-8-sig"))
+                                if text and "-->" in payload.decode("utf-8-sig"):
+                                    return text,"fr","Sous-titres français · WebVTT"
+                                errors.append("VTT vide")
+                                continue
+                            data=json.loads(payload)
                             lines=[]
                             for event in data.get("events",[]):
                                 text="".join(seg.get("utf8","") for seg in event.get("segs",[]))
@@ -993,7 +1067,7 @@ def ytdlp_french_subtitles(vid):
                             errors.append(type(exc).__name__)
                         if len(errors)>=3:
                             return "","","yt-dlp · "+", ".join(errors)
-            return "","","yt-dlp · "+(", ".join(errors) or "aucune piste française JSON3 accessible")
+            return "","","yt-dlp · "+(", ".join(errors) or "aucune piste française JSON3 ou WebVTT accessible")
     except Exception as exc:
         return "","",f"yt-dlp · {type(exc).__name__}"
 
@@ -7574,7 +7648,7 @@ def analysis_worker(vid,existing,status):
         # Réappliquer les règles locales aux deux transcriptions, sans
         # télécharger de texte ni refaire les vérifications en ligne.
         record=copy.deepcopy(existing)
-        if not (record.get("transcript") or record.get("transcript_manual") or record.get("transcript_original")):
+        if not any((record.get(k) or "").strip() for k in ("transcript","transcript_manual","transcript_original")):
             stage("Nouvelle tentative de récupération de la transcription…")
             enrich_transcript(record)
             if record.get("transcript"):
@@ -9264,6 +9338,7 @@ def main():
         st.caption(st.session_state["discovery_error"])
     if st.session_state.get("analysis_input_error") and not preview_id:
         st.error(st.session_state["analysis_input_error"])
+    caption_rescue(preview_id)
     # Le lecteur est un composant invariant, hors du fragment de résultats.
     # Son srcdoc ne change pas lorsque l'analyse se termine.
     progress_slot=st.container(key="analysis_progress_slot")
