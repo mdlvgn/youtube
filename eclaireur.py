@@ -81,22 +81,43 @@ def git_excel_id(content):
 
 
 def configure_excel_backup():
+    s=GH_STATE
+    try:
+        cfg=st.secrets.get("github",{})
+    except Exception:
+        cfg={}
+    repo=str(cfg.get("repo","")).strip()
+    branch=str(cfg.get("branch","main")).strip()
+    token=str(cfg.get("token","")).strip()
+    if (repo.lower(),branch)!=("mdlvgn/youtube","main") or not token:
+        s.update(token="",error="Vérifiez les Secrets [github] du site (repo mdlvgn/youtube, branch main, token).")
+        return
+    # Une lecture de page ne doit pas attendre la fin d'un export Excel.
+    if s.get("checked") and s.get("token")==token:return
     with LIBRARY_EXPORT_LOCK:
-        s=GH_STATE
-        try:
-            cfg=st.secrets.get("github",{})
-        except Exception:
-            cfg={}
-        repo=str(cfg.get("repo","")).strip()
-        branch=str(cfg.get("branch","main")).strip()
-        token=str(cfg.get("token","")).strip()
-        if (repo.lower(),branch)!=("mdlvgn/youtube","main") or not token:
-            s.update(token="",error="Vérifiez les Secrets [github] du site (repo mdlvgn/youtube, branch main, token).")
-            return
         if s.get("token")!=token:
             s.update(token=token,target=(repo,branch),checked=False)
         if not s["checked"]:
             sync_excel_backup(startup=True)
+
+
+
+def verified_recovery_records(data):
+    """Vérifier l'intégralité du ZIP, la base cachée et le dictionnaire avant restauration."""
+    from io import BytesIO
+    from zipfile import ZipFile
+    from openpyxl import load_workbook
+    with ZipFile(BytesIO(data)) as book:
+        if book.testzip() is not None:raise ValueError("Une partie du fichier GitHub est corrompue.")
+    rows=read_excel_records(BytesIO(data))
+    if rows is None:raise ValueError("Le fichier GitHub n'est pas une bibliothèque Éclaireur.")
+    wb=load_workbook(BytesIO(data),read_only=True)
+    try:
+        required={"Vidéos","Personnes","Mots-clés","Publications","Autres vidéos","Transcriptions","Transcription OCR","Descriptions",DICTIONARY_SHEET,STORE_SHEET}
+        if not required.issubset(wb.sheetnames):raise ValueError("Des onglets Excel sont absents de la copie GitHub.")
+        dictionary_rows_from_sheet(wb[DICTIONARY_SHEET])
+    finally:wb.close()
+    return rows
 
 
 def sync_excel_backup(startup=False):
@@ -117,9 +138,31 @@ def sync_excel_backup(startup=False):
             return r.content
         s.update(checked=True,syncing=True,error="")
         try:
+            original_stamp=workbook_file_stamp(LIBRARY_XLSX)
             raw=LIBRARY_XLSX.read_bytes() if LIBRARY_XLSX.exists() else None
             remote=fetch()
             sha=git_excel_id(remote)
+            from zipfile import is_zipfile,BadZipFile
+            if not is_zipfile(BytesIO(remote)):
+                raise RuntimeError("Copie GitHub invalide : le fichier n'est pas un Excel .xlsx lisible. Aucun fichier ne sera écrasé.")
+            if startup and raw is not None and not is_zipfile(BytesIO(raw)):
+                # Le fichier local n'est pas un ZIP Excel. Celui de GitHub doit
+                # être vérifié AVANT toute substitution ; conserver le local.
+                try:valid=verified_recovery_records(remote)
+                except Exception as exc:
+                    raise RuntimeError("Copie GitHub inutilisable : "+type(exc).__name__+". Le fichier local est conservé.") from exc
+                if not valid or (s.get("count") and len(valid)<s["count"]):
+                    raise RuntimeError("Copie GitHub incomplète : restauration annulée pour protéger les vidéos.")
+                if workbook_file_stamp(LIBRARY_XLSX)!=original_stamp:
+                    raise RuntimeError("Conflit : le fichier local a changé. Réessayez la vérification.")
+                with tempfile.NamedTemporaryFile(dir=LIBRARY_XLSX.parent,prefix="eclaireur_excel_invalide_",suffix=".bak",delete=False) as archive:
+                    archive.write(raw)
+                with tempfile.NamedTemporaryFile(dir=LIBRARY_XLSX.parent,prefix=".eclaireur_recovery_",suffix=".xlsx",delete=False) as tmp:
+                    tmp.write(remote);tmp.flush();os.fsync(tmp.fileno());tmpname=tmp.name
+                try:os.replace(tmpname,LIBRARY_XLSX)
+                finally:Path(tmpname).unlink(missing_ok=True)
+                s["recovered_notice"]=f"Bibliothèque restaurée depuis GitHub : {len(valid)} fiches vérifiées. Ancien fichier local conservé en secours."
+                raw=remote
             if startup and raw!=remote:
                 # Un redémarrage avant la fin de GitHub ne doit jamais effacer
                 # des ajouts/exclusions du dictionnaire qui sont déjà dans Excel local.
@@ -133,10 +176,14 @@ def sync_excel_backup(startup=False):
                     if local_dictionary is not None and remote_dictionary is not None and local_dictionary!=remote_dictionary:
                         raise RuntimeError("Conflit au démarrage : les dictionnaires Excel local et GitHub diffèrent. Copie locale conservée ; vérifiez les deux versions avant synchronisation.")
                 rows=read_excel_records(BytesIO(remote))
+                if rows is None or (not raw and s.get("count") and len(rows)<s["count"]):
+                    raise RuntimeError("Copie GitHub incomplète : restauration annulée pour protéger les vidéos.")
                 local=read_excel_records(BytesIO(raw)) if raw else []
                 by_id={r["id"]:r for r in rows}
                 if any(by_id.get(r["id"])!=r for r in local):
                     raise RuntimeError(f"Conflit au démarrage. GitHub contient {len(rows)} fiches, la copie locale {len(local)}. Aucun écrasement.")
+                if workbook_file_stamp(LIBRARY_XLSX)!=original_stamp:
+                    raise RuntimeError("Conflit : le fichier local a changé. Réessayez la vérification.")
                 if raw:
                     with tempfile.NamedTemporaryFile(dir=LIBRARY_XLSX.parent,suffix=".bak",delete=False) as archive:
                         archive.write(raw)
@@ -162,7 +209,7 @@ def sync_excel_backup(startup=False):
             s.update(base=sha,pending=None,error="",verified=sha,count=count,
                      verified_time=datetime.utcnow().strftime("%H:%M:%S UTC"))
         except RuntimeError as err:
-            s["error"]=str(err) if str(err).startswith(("Lecture GitHub","Conflit","Écriture refusée","Le fichier relu")) else "Erreur de synchronisation."
+            s["error"]=str(err) if str(err).startswith(("Lecture GitHub","Conflit","Écriture refusée","Le fichier relu","Copie GitHub")) else "Erreur de synchronisation."
         except Exception as exc:
             s["error"]=f"Vérification impossible ({type(exc).__name__}). Ne redémarrez pas le site."
         finally:
@@ -178,8 +225,9 @@ def schedule_excel_backup():
         GH_STATE["backup_running"]=True
     def run():
         while True:
-            # Laisser plusieurs corrections successives partager un même envoi.
-            time.sleep(.65)
+            # Regrouper les écritures rapprochées pour éviter les mises à jour
+            # GitHub à chaque mot, sans ralentir la confirmation Excel locale.
+            time.sleep(3)
             with GITHUB_QUEUE_LOCK:
                 GH_STATE["backup_requested"]=False
             try:
@@ -1114,7 +1162,7 @@ def import_caption_text(raw):
 def caption_rescue(vid):
     item=st.session_state.get("current") or {}
     if (not vid or item.get("id")!=vid or (item.get("transcript") or "").strip()
-        or st.session_state.get("analysis_job")):
+        or writes_blocked()):
         return
     st.markdown(f"[Ouvrir cette vidéo sur YouTube]({watch_url(vid)})")
     raw=st.text_area("Transcription à coller",key="paste_"+vid,height=180)
@@ -1135,8 +1183,9 @@ def caption_rescue(vid):
         text=punctuate_transcript(text,"fr")
         current["transcript_note"]="Import manuel"
         status={"lock":threading.Lock(),"text":"Import de la transcription…"}
-        future=analysis_pool().submit(transcript_edit_worker,vid,current,status,text,str(time.time_ns()),"save")
-        st.session_state["analysis_job"]={"id":vid,"status":status,"future":future,"kind":"transcript_edit"}
+        nonce=str(time.time_ns())
+        future=analysis_pool().submit(transcript_edit_worker,vid,current,status,text,nonce,"save")
+        st.session_state["analysis_job"]={"id":vid,"status":status,"future":future,"kind":"transcript_edit","mode":"save","nonce":nonce}
         st.rerun()
 
 
@@ -3210,9 +3259,17 @@ def merge_screen_people(spoken,screen):
     return sorted(entries,key=lambda p:(min(p.get("times") or [10**9]),p["name"]))
 
 
-def ensure_people(record):
-    signature = hashlib.sha256(json.dumps(["people-v62-role-phrase",DICTIONARY_REVISION,record.get("transcript",""),record.get("language",""),
+def people_signature_for(record):
+    return hashlib.sha256(json.dumps(["people-v62-role-phrase",DICTIONARY_REVISION,record.get("transcript",""),record.get("language",""),
                                 record.get("extra_first_names","")],ensure_ascii=False,sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def people_need_refresh(record):
+    return bool(record.get("people_analysis_stale") or (record.get("transcript") and record.get("people_signature")!=people_signature_for(record)))
+
+
+def ensure_people(record):
+    signature=people_signature_for(record)
     if record.get("people_signature") != signature:
         entries = person_context(record)
         record["person_details"] = entries
@@ -3400,7 +3457,7 @@ def cleanup_already_done(path):
                 CLEANUP_TAG.encode() in book.read("docProps/core.xml"))
 
 
-def export_library_excel(records, destination=None, dictionary_override=None):
+def export_library_excel(records, destination=None, dictionary_override=None, only_sheets=None):
     """Classeur autonome. Les feuilles visibles sont régénérées depuis les fiches complètes."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -3473,15 +3530,16 @@ def export_library_excel(records, destination=None, dictionary_override=None):
         saved=record.get("saved_at","")
         try:saved=datetime.fromisoformat(saved).replace(tzinfo=None)
         except (ValueError,TypeError):pass
-        displayed=display_people(record)
-        period=historical_period_data(record,displayed)
-        add(videos,[vid,record.get("title",""),record.get("channel",""),excel_date(record.get("date")),
-                    excel_date(record.get("upload_date") or (record.get("date") if record.get("date_source")=="upload" else "")),url,saved,period.get("label",""),period.get("dates","")],{6:url})
-        seconds=duration_seconds(record.get("duration"))
-        if seconds:
-            duration_cell=videos.cell(row_counters["Vidéos"],10,seconds/86400)
-            duration_cell.number_format="[hh]:mm:ss"
-        for person in displayed:
+        displayed=display_people(record) if only_sheets is None or {"Vidéos","Personnes"}&set(only_sheets) else []
+        if only_sheets is None or "Vidéos" in only_sheets:
+            period=historical_period_data(record,displayed)
+            add(videos,[vid,record.get("title",""),record.get("channel",""),excel_date(record.get("date")),
+                        excel_date(record.get("upload_date") or (record.get("date") if record.get("date_source")=="upload" else "")),url,saved,period.get("label",""),period.get("dates","")],{6:url})
+            seconds=duration_seconds(record.get("duration"))
+            if seconds:
+                duration_cell=videos.cell(row_counters["Vidéos"],10,seconds/86400)
+                duration_cell.number_format="[hh]:mm:ss"
+        for person in (displayed if only_sheets is None or "Personnes" in only_sheets else []):
             name=str(person.get("name",""))
             google=person_google_url(person)
             life=person_life_data(record,person)
@@ -3491,23 +3549,23 @@ def export_library_excel(records, destination=None, dictionary_override=None):
                 play=url+"&t="+str(int(sec))+"s" if valid else ""
                 add(persons,[vid,name,visible_person_role(person.get("screen_role") or person.get("role")),
                     person.get("context") or person.get("screen_text",""),clock(sec) if valid else "",play,google,life_date_label(life.get("birth")),life_date_label(life.get("death")),life.get("url","")],{6:play,7:google,10:life.get("url","")})
-        for kw in display_keywords(record):
+        for kw in (display_keywords(record) if only_sheets is None or "Mots-clés" in only_sheets else []):
             add(keys,[vid,kw.get("term",""),kw.get("count",0),"Oui" if kw.get("hashtag") else ""])
-        for category,field in (("Récentes","recent"),("Antérieures","older")):
+        for category,field in ((("Récentes","recent"),("Antérieures","older")) if only_sheets is None or "Publications" in only_sheets else []):
             for paper in sorted(record.get(field,[]),key=publication_date_key,reverse=True):
                 doi=str(paper.get("doi") or "")
                 add(papers,[vid,category,paper.get("title",""),paper.get("authors",""),excel_date(paper.get("date")),paper.get("journal",""),doi],{7:"https://doi.org/"+quote(doi,safe="/") if doi else ""})
-        for item in sort_related_dates(record.get("related",[])):
+        for item in (sort_related_dates(record.get("related",[])) if only_sheets is None or "Autres vidéos" in only_sheets else []):
             rid=str(item.get("id",""))
             if not ID_PATTERN.fullmatch(rid):continue
             rurl=watch_url(rid)
             add(related,[vid,item.get("title",""),item.get("channel",""),related_date_label(item),rurl,item.get("reason","")],{5:rurl})
-        for segment in transcript_segments(record.get("transcript","")):
+        for segment in (transcript_segments(record.get("transcript","")) if only_sheets is None or "Transcriptions" in only_sheets else []):
             sec=segment["time"]
             play=url+"&t="+str(sec)+"s" if sec is not None else ""
             for part in chunks(segment["text"]):
                 add(trans,[vid,clock(sec) if sec is not None else "",part,play],{4:play})
-        for line in ocr_record_text(record).splitlines():
+        for line in (ocr_record_text(record).splitlines() if only_sheets is None or "Transcription OCR" in only_sheets else []):
             if not line.strip():continue
             match=re.match(r"^\[(\d+(?::\d{2}){1,2})\]\s*(.*)$",line)
             stamp,text=match.groups() if match else ("",line)
@@ -3520,7 +3578,7 @@ def export_library_excel(records, destination=None, dictionary_override=None):
                 for c in ocr[row]:
                     c.alignment=Alignment(vertical="center",wrap_text=True)
                     if row%2==0:c.fill=PatternFill("solid",fgColor="EAF5F3")
-        for i,part in enumerate(chunks(record.get("description","")),1):
+        for i,part in enumerate(chunks(record.get("description","")) if only_sheets is None or "Descriptions" in only_sheets else [],1):
             if part:add(desc,[vid,i,part])
     for ws in wb:
         if ws.title!=DICTIONARY_SHEET:ws.auto_filter.ref=ws.dimensions
@@ -3550,11 +3608,371 @@ def export_library_excel(records, destination=None, dictionary_override=None):
             raise ValueError("Le classeur a changé pendant l'enregistrement. Réessayez.")
         os.replace(tmp,destination)
         if destination.resolve()==LIBRARY_XLSX.resolve():
-            sync_excel_backup()
+            # Excel a été relu et remplacé : l'envoi GitHub est indépendant.
+            # Un incident réseau ne doit ni bloquer ni déclarer cette écriture perdue.
+            try:schedule_excel_backup()
+            except Exception as exc:GH_STATE["error"]=f"Excel enregistré, GitHub non lancé ({type(exc).__name__})."
     finally:
         wb.close()
         Path(tmp).unlink(missing_ok=True)
     return destination
+
+
+
+class FastExcelUnsupported(Exception):
+    """Le fichier ne suit pas le format généré par Éclaireur : ne pas le modifier partiellement."""
+
+
+# Les mises à jour partielles ne chargent jamais en mémoire les centaines de
+# milliers de cellules. Les grosses feuilles décompressées sont lues via mmap.
+_FAST_ROW=re.compile(rb'<row r="(\d+)"[^>]*>.*?</row>',re.S)
+_FAST_LINK=re.compile(rb'<hyperlink\s[^>]*?/>')
+_FAST_REL=re.compile(rb'<Relationship\s[^>]*?/>')
+_FAST_ROW_REF=re.compile(rb'(<(?:row|c) r=")([A-Z]*)(\d+)(")')
+_FAST_CELL_STYLE=re.compile(rb'(<c\b[^>]*?\bs=")(\d+)(")')
+
+
+def fast_copy_range(data,out,start,end):
+    while start<end:
+        stop=min(end,start+1024*1024)
+        out.write(data[start:stop]);start=stop
+
+
+def fast_mapped_member(archive,member):
+    """Contexte de lecture bornée, même pour une feuille XML de 200 Mo."""
+    from contextlib import contextmanager
+    import mmap
+    @contextmanager
+    def opened():
+        with tempfile.TemporaryFile(dir=str(LIBRARY_XLSX.parent)) as file:
+            with archive.open(member) as inp:shutil.copyfileobj(inp,file,1024*1024)
+            file.flush()
+            if file.tell()==0:raise FastExcelUnsupported("Partie XML vide.")
+            with mmap.mmap(file.fileno(),0,access=mmap.ACCESS_READ) as data:
+                yield data
+    return opened()
+
+
+def fast_style_map(old,new):
+    from xml.etree import ElementTree as ET
+    def signature(node):
+        return (node.tag.rsplit("}",1)[-1],tuple(sorted(node.attrib.items())),node.text or "",
+                tuple(signature(x) for x in node))
+    def styles(raw):
+        root=ET.fromstring(raw);ns={"m":root.tag.split("}")[0][1:]}
+        groups={kind:[signature(x) for x in root.find("m:"+kind,ns)]
+                for kind in ("fonts","fills","borders")}
+        fmts={int(x.get("numFmtId")):x.get("formatCode") for x in root.findall("m:numFmts/m:numFmt",ns)}
+        result=[]
+        for xf in root.find("m:cellXfs",ns):
+            attrs=dict(xf.attrib)
+            for attr,kind in (("fontId","fonts"),("fillId","fills"),("borderId","borders")):
+                attrs[attr]=groups[kind][int(attrs.get(attr,0))]
+            fmt=int(attrs.get("numFmtId",0));attrs["numFmtId"]=fmts.get(fmt,fmt)
+            result.append((tuple(sorted(attrs.items())),tuple(signature(x) for x in xf)))
+        return result
+    originals={sig:i for i,sig in enumerate(styles(old))}
+    return {i:originals[sig] for i,sig in enumerate(styles(new)) if sig in originals}
+
+
+def fast_rebase_row(row,offset,style_map=None):
+    if offset:
+        row=_FAST_ROW_REF.sub(lambda m:m[1]+m[2]+str(int(m[3])+offset).encode()+m[4],row)
+    if style_map is not None:
+        def remap(m):
+            old=int(m[2])
+            if old not in style_map:raise FastExcelUnsupported("Nouveau style Excel non disponible dans le classeur.")
+            return m[1]+str(style_map[old]).encode()+m[3]
+        row=_FAST_CELL_STYLE.sub(remap,row)
+    return row
+
+
+def fast_relationship_member(member):
+    import posixpath
+    directory,name=posixpath.split(member)
+    return posixpath.join(directory,"_rels",name+".rels")
+
+
+def fast_dimension(raw,max_row):
+    # Le format natif utilise une étendue A1:<colonne><dernière ligne>.
+    pattern=rb'(<(?:dimension|autoFilter) ref="A1:[A-Z]+)\d+(")'
+    return re.sub(pattern,lambda m:m[1]+str(max_row).encode()+m[2],raw)
+
+
+def fast_sheet_plan(source,small,member,small_member,vid,style_map,require_row=False):
+    """Plan borné en mémoire : les seules cellules nouvelles proviennent d'un export d'une fiche."""
+    small_raw=small.read(small_member)
+    small_rows=[m.group() for m in _FAST_ROW.finditer(small_raw) if int(m[1])>1]
+    small_rels=fast_relationship_member(small_member)
+    rel_raw=small.read(small_rels) if small_rels in small.namelist() else b""
+    with fast_mapped_member(source,member) as raw:
+        sheet_begin=raw.find(b"<sheetData>");sheet_end=raw.find(b"</sheetData>")
+        if sheet_begin<0 or sheet_end<0:raise FastExcelUnsupported("Format de feuille différent.")
+        sheet_begin+=len(b"<sheetData>")
+        header=raw[:sheet_begin]
+        dim=re.search(rb'<dimension ref="A1:[A-Z]+(\d+)"/>',header)
+        if not dim:raise FastExcelUnsupported("Dimensions Excel non standard.")
+        max_row=int(dim[1])
+        id_pattern=re.compile(rb'<row r="(\d+)"[^>]*><c r="A\1"[^>]*><is><t(?: [^>]*)?>'+re.escape(vid.encode("ascii"))+rb'</t></is></c>')
+        matches=list(id_pattern.finditer(raw,sheet_begin,sheet_end))
+        if require_row and not matches:raise FastExcelUnsupported("Fiche absente de la feuille visible.")
+        if matches:
+            first=int(matches[0][1]);last=int(matches[-1][1])
+            if len(matches)!=last-first+1:raise FastExcelUnsupported("Les lignes de la fiche ne sont plus contiguës.")
+            begin=matches[0].start();end=raw.find(b"</row>",matches[-1].end(),sheet_end)
+            if end<0:raise FastExcelUnsupported("Ligne Excel incomplète.")
+            end+=len(b"</row>")
+        else:first=max_row+1;last=max_row;begin=end=sheet_end
+        delta=len(small_rows)-len(matches)
+        if max_row+delta>1048576:raise ValueError("Nombre maximal de lignes Excel dépassé.")
+    # Chaque nouvelle relation a un identifiant unique. Les relations des autres
+    # fiches restent exactement les mêmes, même si leurs numéros de ligne bougent.
+    prefix=("rIdEcl"+os.urandom(8).hex()+"_").encode()
+    link_map={}
+    new_rels=[]
+    for hit in _FAST_REL.finditer(rel_raw):
+        entry=hit.group();rel=re.search(rb'\bId="([^"]+)"',entry)
+        if not rel:raise FastExcelUnsupported("Relation Excel inconnue.")
+        old=rel[1];new=prefix+old;link_map[old]=new
+        new_rels.append(entry[:rel.start(1)]+new+entry[rel.end(1):])
+    new_links=[]
+    for hit in _FAST_LINK.finditer(small_raw):
+        entry=hit.group()
+        ref=re.search(rb'\bref="([A-Z]+)(\d+)"',entry)
+        rid=re.search(rb'\br:id="([^"]+)"',entry)
+        if not ref or not rid or rid[1] not in link_map:raise FastExcelUnsupported("Lien Excel non standard.")
+        entry=entry[:rid.start(1)]+link_map[rid[1]]+entry[rid.end(1):]
+        ref=re.search(rb'\bref="([A-Z]+)(\d+)"',entry)
+        entry=entry[:ref.start(2)]+str(int(ref[2])+first-2).encode()+entry[ref.end(2):]
+        new_links.append(entry)
+    return {"first":first,"last":last,"begin":begin,"end":end,"data_begin":sheet_begin,
+            "data_end":sheet_end,"delta":delta,"max_row":max_row+delta,
+            "rows":[fast_rebase_row(row,first-2,style_map) for row in small_rows],
+            "links":new_links,"rels":new_rels,"removed":set()}
+
+
+def fast_write_sheet(source,member,out,plan):
+    with fast_mapped_member(source,member) as raw:
+        first,last,delta=plan["first"],plan["last"],plan["delta"]
+        out.write(fast_dimension(raw[:plan["data_begin"]],plan["max_row"]))
+        fast_copy_range(raw,out,plan["data_begin"],plan["begin"])
+        for row in plan["rows"]:out.write(row)
+        pos=plan["end"];stop=plan["data_end"]
+        if delta:
+            buffer=bytearray()
+            for match in _FAST_ROW.finditer(raw,pos,stop):
+                if raw[pos:match.start()].strip():raise FastExcelUnsupported("Structure des lignes Excel non reconnue.")
+                buffer.extend(fast_rebase_row(match.group(),delta))
+                pos=match.end()
+                if len(buffer)>1024*1024:out.write(buffer);buffer.clear()
+            if buffer:out.write(buffer)
+            if raw[pos:stop].strip():raise FastExcelUnsupported("Fin de feuille non reconnue.")
+        else:fast_copy_range(raw,out,pos,stop)
+        links_start=raw.find(b"<hyperlinks>",stop)
+        links_end=raw.find(b"</hyperlinks>",stop)
+        if links_start<0:
+            if links_end>=0:raise FastExcelUnsupported("Section de liens incomplète.")
+            # La feuille sans lien peut en recevoir (un prénom ajouté, par exemple).
+            where=raw.find(b"<pageMargins",stop)
+            if where<0:raise FastExcelUnsupported("Fin de feuille non standard.")
+            out.write(fast_dimension(raw[stop:where],plan["max_row"]))
+            if plan["links"]:out.write(b"<hyperlinks>"+b"".join(plan["links"])+b"</hyperlinks>")
+            fast_copy_range(raw,out,where,len(raw))
+            return
+        if links_end<links_start:raise FastExcelUnsupported("Section de liens incomplète.")
+        begin=links_start+len(b"<hyperlinks>")
+        out.write(fast_dimension(raw[stop:begin],plan["max_row"]))
+        # Copier les grands blocs inchangés, pas un write() par ancien lien.
+        cursor=begin;inserted=False;buffer=bytearray()
+        def flush():
+            if buffer:out.write(buffer);buffer.clear()
+        for hit in _FAST_LINK.finditer(raw,begin,links_end):
+            entry=hit.group()
+            ref=re.search(rb'\bref="([A-Z]+)(\d+)"',entry)
+            rid=re.search(rb'\br:id="([^"]+)"',entry)
+            if not ref or not rid:raise FastExcelUnsupported("Lien de feuille non standard.")
+            row=int(ref[2])
+            if not inserted and row>=first:
+                flush();fast_copy_range(raw,out,cursor,hit.start())
+                out.write(b"".join(plan["links"]));cursor=hit.start();inserted=True
+            if first<=row<=last:
+                flush();fast_copy_range(raw,out,cursor,hit.start())
+                plan["removed"].add(rid[1]);cursor=hit.end()
+            elif delta and row>last:
+                if cursor!=hit.start():
+                    flush();fast_copy_range(raw,out,cursor,hit.start())
+                buffer.extend(entry[:ref.start(2)]+str(row+delta).encode()+entry[ref.end(2):])
+                cursor=hit.end()
+                if len(buffer)>1024*1024:flush()
+        flush();fast_copy_range(raw,out,cursor,links_end)
+        if not inserted:out.write(b"".join(plan["links"]))
+        fast_copy_range(raw,out,links_end,len(raw))
+
+
+def fast_write_relationships(source,member,out,plan):
+    if member not in source.namelist():
+        if plan["removed"]:raise FastExcelUnsupported("Relations de liens absentes.")
+        out.write(b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'+b"".join(plan["rels"])+b"</Relationships>")
+        return
+    with fast_mapped_member(source,member) as raw:
+        stop=raw.rfind(b"</Relationships>")
+        if stop<0:raise FastExcelUnsupported("Fichier de relations non standard.")
+        cursor=0;removed=set()
+        if plan["removed"]:
+            for hit in _FAST_REL.finditer(raw,0,stop):
+                rid=re.search(rb'\bId="([^"]+)"',hit.group())
+                if rid and rid[1] in plan["removed"]:
+                    fast_copy_range(raw,out,cursor,hit.start())
+                    cursor=hit.end();removed.add(rid[1])
+        if removed!=plan["removed"]:raise FastExcelUnsupported("Relations d'origine manquantes.")
+        fast_copy_range(raw,out,cursor,stop)
+        out.write(b"".join(plan["rels"]))
+        fast_copy_range(raw,out,stop,len(raw))
+
+
+def fast_store_xml(raw,records):
+    """Recalcul du contrôle d'intégrité de la base cachée, sans réexport des autres feuilles."""
+    digest=hashlib.sha256();body=bytearray();row=2
+    for record in records:
+        data=packed_record(record);digest.update(data.encode("ascii"))
+        for index,pos in enumerate(range(0,len(data),30000),1):
+            part=data[pos:pos+30000]
+            body.extend(f'<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>{record["id"]}</t></is></c><c r="B{row}" t="n"><v>{index}</v></c><c r="C{row}" t="inlineStr"><is><t>{part}</t></is></c></row>'.encode("ascii"))
+            row+=1
+    header=f'<row r="1"><c r="A1" t="inlineStr"><is><t>{STORE_VERSION}</t></is></c><c r="B1" t="n"><v>{len(records)}</v></c><c r="C1" t="inlineStr"><is><t>{digest.hexdigest()}</t></is></c></row>'.encode("ascii")
+    start=raw.find(b"<sheetData>");end=raw.find(b"</sheetData>")
+    if start<0 or end<0:raise FastExcelUnsupported("Base Excel non standard.")
+    return fast_dimension(raw[:start],row-1)+b"<sheetData>"+header+body+raw[end:]
+
+
+
+def transcript_cell_delta(previous,record):
+    """Si les horaires et le nombre de cellules restent les mêmes, modifier uniquement les C concernées."""
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    def rows(r):
+        for seg in transcript_segments(r.get("transcript","")):
+            text=seg["text"]
+            for pos in range(0,len(text),30000):
+                yield seg["time"],ILLEGAL_CHARACTERS_RE.sub("",text[pos:pos+30000])
+    old=list(rows(previous));new=list(rows(record))
+    if len(old)!=len(new) or any(a[0]!=b[0] for a,b in zip(old,new)):return None
+    return len(old),[(i,a[1],b[1]) for i,(a,b) in enumerate(zip(old,new)) if a[1]!=b[1]]
+
+
+def fast_write_transcript_delta(source,member,out,record,delta):
+    from xml.etree import ElementTree as ET
+    count,changes=delta
+    with fast_mapped_member(source,member) as raw:
+        begin=raw.find(b"<sheetData>");end=raw.find(b"</sheetData>")
+        if begin<0 or end<0:raise FastExcelUnsupported("Feuille de transcription non standard.")
+        vid=record["id"].encode("ascii")
+        pattern=re.compile(rb'<row r="(\d+)"[^>]*><c r="A\1"[^>]*><is><t(?: [^>]*)?>'+re.escape(vid)+rb'</t></is></c>')
+        matches=list(pattern.finditer(raw,begin,end))
+        if len(matches)!=count:raise FastExcelUnsupported("Le nombre de lignes visibles diffère de la fiche.")
+        cursor=0
+        for index,old,new in changes:
+            row=matches[index];row_end=raw.find(b"</row>",row.end(),end)
+            if row_end<0:raise FastExcelUnsupported("Ligne de transcription incomplète.")
+            cell_pattern=re.compile(rb'<c r="C'+row[1]+rb'"[^>]*>.*?</c>',re.S)
+            cell=cell_pattern.search(raw,row.end(),row_end)
+            if not cell:raise FastExcelUnsupported("Cellule de transcription absente.")
+            original=ET.fromstring(cell.group())
+            text="".join(node.text or "" for node in original.iter("t"))
+            if text!=old:raise ValueError("Le texte de la feuille Excel a changé depuis son ouverture. Sauvegarde annulée pour éviter un écrasement.")
+            style=original.get("s")
+            style_attr=f' s="{style}"' if style else ""
+            escaped=html.escape(new,quote=False)
+            space=' xml:space="preserve"' if new!=new.strip() else ""
+            replacement=f'<c r="C{row[1].decode()}"{style_attr} t="inlineStr"><is><t{space}>{escaped}</t></is></c>'.encode("ascii","xmlcharrefreplace")
+            fast_copy_range(raw,out,cursor,cell.start());out.write(replacement);cursor=cell.end()
+        fast_copy_range(raw,out,cursor,len(raw))
+
+
+def save_edited_record(record,status,kind="transcript"):
+    """Écrire uniquement la vidéo éditée + les feuilles nécessaires, avec validation atomique."""
+    from zipfile import ZipFile,ZIP_DEFLATED
+    path=LIBRARY_XLSX
+    with LIBRARY_EXPORT_LOCK:
+        stamp=workbook_file_stamp(path)
+        # Relecture du catalogue complet caché (compressé), pas des 105 transcriptions visibles.
+        records=load_library()
+        previous=next((x for x in records if x["id"]==record["id"]),None)
+        if previous is None:
+            save_record(record);return
+        if previous.get("saved_at","")!=record.get("saved_at",""):
+            raise ValueError("La fiche a été modifiée depuis son ouverture. Rouvrez la dernière version avant de sauvegarder.")
+        correct_bramly(record)
+        stored={**record,"saved_at":datetime.now().isoformat(timespec="microseconds")}
+        expected=[stored if r["id"]==stored["id"] else r for r in records]
+        sheets={
+            "transcript_only":["Vidéos","Transcriptions"],
+            "people":["Vidéos","Personnes","Mots-clés"],
+            "ocr":["Vidéos","Personnes","Mots-clés","Transcription OCR"],
+            "transcript":["Vidéos","Personnes","Mots-clés","Transcriptions"]
+        }[kind]
+        direct_delta=transcript_cell_delta(previous,stored) if kind=="transcript_only" else None
+        if direct_delta is not None:sheets.remove("Transcriptions")
+        with tempfile.TemporaryDirectory(prefix=".eclaireur_edit_",dir=str(path.parent)) as folder:
+            small_path=Path(folder)/"single.xlsx";new_path=Path(folder)/"updated.xlsx"
+            try:
+                # Réutiliser exactement le même générateur de cellules pour cette seule fiche.
+                export_library_excel([stored],destination=small_path,dictionary_override=read_dictionary_rows(path),only_sheets=sheets)
+                with ZipFile(path) as source,ZipFile(small_path) as small:
+                    if "xl/sharedStrings.xml" in source.namelist():
+                        raise FastExcelUnsupported("Le classeur a été réenregistré par un autre logiciel.")
+                    if len(source.namelist())!=len(set(source.namelist())):raise FastExcelUnsupported("Entrées ZIP dupliquées.")
+                    style_map=fast_style_map(source.read("xl/styles.xml"),small.read("xl/styles.xml"))
+                    plans={}
+                    for name in sheets:
+                        member=excel_sheet_member(source,name);mini=excel_sheet_member(small,name)
+                        plans[member]=fast_sheet_plan(source,small,member,mini,stored["id"],style_map,
+                            require_row=name=="Vidéos" or (name=="Transcriptions" and bool(previous.get("transcript","").strip())))
+                    rel_plans={fast_relationship_member(member):plan for member,plan in plans.items()}
+                    store=excel_sheet_member(source,STORE_SHEET)
+                    delta_member=excel_sheet_member(source,"Transcriptions") if direct_delta is not None and direct_delta[1] else None
+                    changed=set(plans)|set(rel_plans)|{store}
+                    if delta_member:changed.add(delta_member)
+                    original={info.filename:(info.CRC,info.file_size) for info in source.infolist()}
+                    present=set(original)
+                    with ZipFile(new_path,"w",compression=ZIP_DEFLATED,compresslevel=1,allowZip64=True) as target:
+                        target.comment=source.comment
+                        # Les feuilles doivent précéder leurs relations afin de connaître les liens supprimés.
+                        if delta_member:
+                            with target.open(delta_member,"w",force_zip64=True) as out:fast_write_transcript_delta(source,delta_member,out,stored,direct_delta)
+                        for member,plan in plans.items():
+                            with target.open(member,"w",force_zip64=True) as out:fast_write_sheet(source,member,out,plan)
+                        for member,plan in rel_plans.items():
+                            if member in present or plan["rels"]:
+                                with target.open(member,"w",force_zip64=True) as out:fast_write_relationships(source,member,out,plan)
+                        target.writestr(store,fast_store_xml(source.read(store),expected))
+                        for info in source.infolist():
+                            if info.filename in changed:continue
+                            new_info=copy.copy(info)
+                            if hasattr(new_info,"compress_level"):new_info.compress_level=1
+                            elif hasattr(new_info,"_compresslevel"):new_info._compresslevel=1
+                            with source.open(info) as inp,target.open(new_info,"w",force_zip64=info.file_size>=2**31) as out:
+                                shutil.copyfileobj(inp,out,1024*1024)
+                with status["lock"]:status["text"]="Vérification de la fiche Excel…"
+                with ZipFile(new_path) as checked:
+                    now={info.filename:(info.CRC,info.file_size) for info in checked.infolist()}
+                    if any(now.get(name)!=sig for name,sig in original.items() if name not in changed):
+                        raise ValueError("Une feuille non concernée a changé ; écriture annulée.")
+                    if set(now)-present-set(rel_plans) or present-set(now):
+                        raise ValueError("Structure Excel modifiée ; écriture annulée.")
+                if read_excel_records(new_path)!=json.loads(json.dumps(expected,ensure_ascii=False)):
+                    raise ValueError("Contrôle du catalogue après sauvegarde en échec.")
+                if workbook_file_stamp(path)!=stamp:
+                    raise ValueError("Le classeur a changé pendant l'enregistrement. Réessayez.")
+                os.replace(new_path,path)
+                record["saved_at"]=stored["saved_at"]
+                try:schedule_excel_backup()
+                except Exception as exc:GH_STATE["error"]=f"Excel enregistré, GitHub non lancé ({type(exc).__name__})."
+            except FastExcelUnsupported as exc:
+                # Les formats externes (p.ex. chaînes partagées) utilisent l'export
+                # éprouvé plutôt qu'une modification XML incertaine.
+                print(f"Éclaireur : export complet nécessaire ({exc})",file=sys.stderr,flush=True)
+                with status["lock"]:status["text"]="Format Excel modifié : export complet nécessaire…"
+                save_record(record)
 
 
 def iso_date(value: str) -> date | None:
@@ -6289,7 +6707,7 @@ def submit_metadata():
         state["metadata_signal"]=""
         existing=state.get("current")
         vid=video_id(state.get("video_url",""))
-        if state.get("analysis_job") or state.get("identity_job") or not existing or existing["id"]!=vid or payload["id"]!=vid:
+        if writes_blocked() or not existing or existing["id"]!=vid or payload["id"]!=vid:
             raise ValueError("Attendez la fin de l’analyse et vérifiez la vidéo.")
         if not payload["nonce"].isdigit():raise ValueError("Enregistrement invalide.")
         record=edit_video_metadata(existing,payload)
@@ -6588,7 +7006,8 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
         '<button type="button" id="transcript-find-toggle" class="transcript-btn" aria-expanded="false" aria-controls="transcript-find-panel">Rechercher / remplacer</button>')
     if vid and not preview and not transcript.strip():
         controls+=f'<button type="button" class="transcript-btn" id="caption-import" data-video="{safe(vid)}">Importer depuis YouTube</button>'
-    edit_status="Transcription sauvegardée · Personnes actualisées." if record.get("transcript_edit_nonce") else ""
+    stale=not preview and people_need_refresh(record)
+    edit_status=("Texte enregistré dans Excel · Personnes à actualiser dans leur onglet." if stale else "Transcription sauvegardée.") if record.get("transcript_edit_nonce") else ""
     toolbar=(f'<div class="transcript-toolbar">{controls}{download}'
              f'<span id="transcript-status" role="status">{safe(edit_status)}</span></div>')
     find_panel="" if preview else (
@@ -6629,7 +7048,7 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
                      f'data-identity-pattern="{safe(identity_pattern)}" data-identity-dictionary="{safe(json.dumps(sorted(explicit_dictionary_variants()),ensure_ascii=False))}" data-identity-exclusions="{safe(json.dumps(DICTIONARY_EXCLUSIONS,ensure_ascii=False))}" data-placeholder="Transcription non disponible.">{timed_transcript_markup(transcript,identity_pattern)}</pre>')
     transcript_html+='</div>'+identity_panel+'</div>'
     transcript_html+=(f'<textarea id="transcript-editor" class="transcript-editor" aria-label="Modifier la transcription" '
-                      f'data-edit-nonce="{safe(record.get("transcript_edit_nonce",""))}" data-identity-error="{safe(record.get("transcript_identity_error",""))}" data-save-error="{safe(record.get("transcript_save_error",""))}" spellcheck="false" hidden>{safe(transcript)}</textarea>')
+                      f'data-people-stale="{1 if stale else 0}" data-edit-nonce="{safe(record.get("transcript_edit_nonce",""))}" data-identity-error="{safe(record.get("transcript_identity_error",""))}" data-save-error="{safe(record.get("transcript_save_error",""))}" spellcheck="false" hidden>{safe(transcript)}</textarea>')
     if punct_button:
         prepared=punctuate_transcript(transcript,record.get("language",""))
         transcript_html+=f'<textarea hidden id="punctuation-base">{safe(prepared)}</textarea>'
@@ -7489,7 +7908,7 @@ function updateTranscriptControls(message=''){
   updateIdentityControls();
   if(status){
     if(message)status.textContent=message;
-    else if(pending)status.textContent=pendingTranscriptMode==='identity'?'Enregistrement local…':pendingTranscriptMode==='punctuate'?'Enregistrement de la ponctuation…':pendingTranscriptMode==='save'?'Sauvegarde et actualisation des personnes…':'Régénération demandée…';
+    else if(pending)status.textContent=pendingTranscriptMode==='identity'?'Enregistrement dans le dictionnaire…':pendingTranscriptMode==='regenerate'?'Actualisation des personnes…':'Sauvegarde du texte dans Excel…';
     else if(dirty)status.textContent='Modifications non sauvegardées.';
     else status.textContent='';
   }
@@ -7629,7 +8048,7 @@ function rebuildEditableTranscript(text,kind='transcript'){
     const editor=document.getElementById('transcript-editor');
     // La liste complète est nécessaire pour un brouillon ; une transcription
     // enregistrée utilise normalement la liste de personnes calculée par Python.
-    if(editor&&(String(text||'')!==editor.defaultValue||pendingTranscriptMode==='identity'))dictionaryMatcher=identityDictionaryMatcher(area);
+    if(editor)dictionaryMatcher=identityDictionaryMatcher(area);
   }
   if(kind==='transcript'&&area.dataset.identityPattern){
     try{matcher=new RegExp('(?<![\\p{L}\\p{N}_])(?:'+area.dataset.identityPattern+')(?![\\p{L}\\p{N}_])','giu');}catch(_){}
@@ -8378,7 +8797,7 @@ window.eclaireurUpdate=function(payload){
   if(acknowledged||!sameVideo){
     pendingTranscriptNonce='';pendingTranscriptMode='';pendingTranscriptText='';
   }
-  if(keepDraft||acknowledged)updateTranscriptControls(textSaveError||(identityAck?(identityError|| (newerDraft?'Dictionnaire actualisé · Texte non sauvegardé.':'Dictionnaire et personnes actualisés.')):acknowledged&&!newerDraft?'Transcription sauvegardée · Personnes actualisées.':''));
+  if(keepDraft||acknowledged)updateTranscriptControls(textSaveError||(identityAck?(identityError|| (newerDraft?'Dictionnaire actualisé · Texte non sauvegardé.':'Dictionnaire et personnes actualisés.')):acknowledged&&!newerDraft?(nextEditor?.dataset.peopleStale==='1'?'Texte enregistré · Personnes à actualiser.':'Personnes actualisées.') :''));
   analyzedId=analyzed;
   document.body.dataset.analyzed=analyzedId;
   // setPreview ne touche à src que si l'identifiant de la vidéo change.
@@ -8405,6 +8824,152 @@ window.eclaireurUpdate=function(payload){
   fitDashboard();fitVideo();
   return true;
 };
+function installDynamicEditing(){
+  if(window.eclaireurDynamicVersion==='dynamic-20270102-1')return;
+  window.eclaireurDynamicVersion='dynamic-20270102-1';
+  let timer=0, requested=false, blocked=false, autoSending=false;
+  const editorNode=()=>document.getElementById('transcript-editor');
+  const stale=()=>editorNode()?.dataset.peopleStale==='1'||transcriptDirty();
+  function peopleNotice(message=''){
+    const panel=document.getElementById('people');if(!panel)return;
+    let note=document.getElementById('people-refresh-note');
+    if(!note){note=document.createElement('div');note.id='people-refresh-note';note.className='identity-note';panel.prepend(note);}
+    note.textContent=message||(stale()?'Personnes à actualiser · Les résultats précédents restent disponibles.':'');
+    note.hidden=!note.textContent;
+  }
+  function queueSave(delay=1200){
+    clearTimeout(timer);
+    if(blocked||!transcriptDirty()||!editorNode()?.value.trim())return;
+    timer=setTimeout(()=>{
+      if(blocked||!transcriptDirty())return;
+      if(pendingTranscriptNonce||pendingOcrNonce){queueSave(750);return;}
+      let input;try{input=window.parent.document.querySelector('.st-key-transcript_signal input');}catch(_){}
+      if(!input||input.disabled){queueSave(750);return;}
+      autoSending=true;
+      try{sendTranscript('save');}finally{autoSending=false;}
+    },delay);
+  }
+  function maybeRefresh(){
+    if(!requested)return;
+    if(blocked){peopleNotice('Sauvegardez le texte avant de recalculer les personnes.');return;}
+    if(transcriptDirty()){queueSave(0);return;}
+    if(pendingTranscriptNonce||pendingOcrNonce){setTimeout(maybeRefresh,750);return;}
+    if(!stale()){requested=false;peopleNotice();return;}
+    let input;try{input=window.parent.document.querySelector('.st-key-transcript_signal input');}catch(_){}
+    if(!input||input.disabled){setTimeout(maybeRefresh,750);return;}
+    requested=false;sendTranscript('regenerate');
+  }
+  function changed(){
+    blocked=false;
+    const editor=editorNode();if(editor&&transcriptDirty()){editor.dataset.peopleStale='1';peopleNotice();queueSave();}
+  }
+  const oldRead=readEditableTranscript;
+  readEditableTranscript=function(){oldRead();changed();};
+  const oldReplace=replaceTranscriptFind,oldAll=replaceAllTranscriptFind;
+  replaceTranscriptFind=function(){oldReplace();changed();};
+  replaceAllTranscriptFind=function(){oldAll();changed();};
+  const oldTab=selectTab;
+  selectTab=function(tab,remember=true){
+    oldTab(tab,remember);
+    if(remember&&tab?.id==='tab-people'&&displayedId===analyzedId&&stale()){
+      requested=true;peopleNotice('Actualisation demandée… Les résultats actuels restent affichés.');maybeRefresh();
+    }
+  };
+  const oldControls=updateTranscriptControls;
+  updateTranscriptControls=function(message=''){
+    oldControls(message);
+    const status=document.getElementById('transcript-status');
+    if(status&&!message&&pendingTranscriptNonce&&pendingTranscriptMode!=='identity'){
+      status.textContent=pendingTranscriptMode==='regenerate'?'Actualisation des personnes…':'Enregistrement du texte dans Excel…';
+    }else if(status&&!message&&!pendingTranscriptNonce&&transcriptDirty()&&!blocked){
+      status.textContent='Sauvegarde automatique en attente…';
+    }
+    if(pendingTranscriptMode==='regenerate')peopleNotice('Actualisation des personnes… Les résultats précédents restent affichés.');
+  };
+  function selectionBackup(area){
+    if(document.activeElement!==area)return null;
+    const selection=window.getSelection();
+    if(!selection?.rangeCount||!area.contains(selection.anchorNode)||!area.contains(selection.focusNode))return null;
+    const offset=(node,pos)=>{const r=document.createRange();r.selectNodeContents(area);r.setEnd(node,pos);return r.toString().length;};
+    return [offset(selection.anchorNode,selection.anchorOffset),offset(selection.focusNode,selection.focusOffset)];
+  }
+  function restoreSelection(area,snapshot){
+    if(!snapshot||!area?.isConnected)return;
+    area.focus({preventScroll:true});
+    const point=offset=>{
+      const walker=document.createTreeWalker(area,NodeFilter.SHOW_TEXT);let node,last=null;
+      while((node=walker.nextNode())){last=node;if(offset<=node.length)return [node,offset];offset-=node.length;}
+      return last?[last,last.length]:[area,0];
+    };
+    const [a,ap]=point(snapshot[0]),[b,bp]=point(snapshot[1]);window.getSelection()?.setBaseAndExtent(a,ap,b,bp);
+  }
+  // Même signal Streamlit que le bouton Sauvegarder. Saisie et sélection sont conservées.
+  sendTranscript=function(mode){
+    const editor=editorNode(),status=document.getElementById('transcript-status');
+    if(!editor||!status||!displayedId||displayedId!==analyzedId||pendingTranscriptNonce||pendingOcrNonce)return;
+    if(!['save','punctuate','regenerate'].includes(mode))return;
+    if(mode==='save'&&!transcriptDirty())return;
+    if(mode==='regenerate'&&transcriptDirty()){requested=true;queueSave(0);return;}
+    if(!editor.value.trim()){updateTranscriptControls('La transcription ne peut pas être vide.');return;}
+    if(!autoSending)blocked=false;
+    try{
+      const input=window.parent.document.querySelector('.st-key-transcript_signal input');
+      if(!input||input.disabled){if(mode==='regenerate'){requested=true;setTimeout(maybeRefresh,750);}else queueSave(750);return;}
+      const area=document.getElementById('transcript-editable'),snapshot=selectionBackup(area);
+      const pane=document.getElementById('transcript-reading'),top=pane?.scrollTop||0;
+      const nonce=String(Date.now()),setter=Object.getOwnPropertyDescriptor(window.parent.HTMLInputElement.prototype,'value').set;
+      const text=mode==='regenerate'?editor.defaultValue:editor.value;
+      pendingTranscriptNonce=nonce;pendingTranscriptMode=mode;pendingTranscriptText=text;
+      if(mode==='save'||mode==='punctuate')editor.dataset.peopleStale='1';
+      input.focus();setter.call(input,JSON.stringify({id:displayedId,text,nonce,mode}));
+      input.dispatchEvent(new window.parent.Event('input',{bubbles:true}));input.blur();
+      restoreSelection(area,snapshot);if(pane)pane.scrollTop=top;
+      updateTranscriptControls();
+    }catch(_){
+      pendingTranscriptNonce='';pendingTranscriptMode='';pendingTranscriptText='';blocked=true;
+      updateTranscriptControls('Sauvegarde indisponible. Le brouillon est conservé.');
+    }
+  };
+  const oldUpdate=window.eclaireurUpdate;
+  window.eclaireurUpdate=function(payload){
+    const previousId=analyzedId,previousNonce=pendingTranscriptNonce,previousMode=pendingTranscriptMode;
+    let incoming;
+    try{incoming=new DOMParser().parseFromString(payload.html,'text/html').getElementById('transcript-editor');}catch(_){}
+    const ack=!!previousNonce&&incoming?.dataset.editNonce===previousNonce;
+    const result=oldUpdate(payload);
+    if(!result)return result;
+    if(previousId!==analyzedId){clearTimeout(timer);requested=false;blocked=false;}
+    const current=editorNode();
+    if(current&&incoming?.dataset.peopleStale!==undefined)current.dataset.peopleStale=incoming.dataset.peopleStale;
+    if(ack&&previousMode!=='identity'){
+      const error=incoming.dataset.saveError||'';
+      if(error){blocked=true;updateTranscriptControls(error);peopleNotice();}
+      else{
+        blocked=false;
+        if(previousMode==='regenerate'){peopleNotice();updateTranscriptControls('Personnes actualisées et enregistrées.');}
+        else {if(current)current.dataset.peopleStale='1';updateTranscriptControls(transcriptDirty()?'Sauvegarde automatique en attente…':'Texte enregistré dans Excel. Personnes à actualiser dans leur onglet.');}
+        if(transcriptDirty())queueSave();
+      }
+    }
+    peopleNotice(pendingTranscriptMode==='regenerate'?'Actualisation des personnes… Les résultats précédents restent affichés.':'');
+    if(requested)maybeRefresh();
+    return result;
+  };
+  // Un ancien iframe peut contenir un brouillon et les anciennes fonctions
+  // de mise en gras. On recompose ses identités sans modifier le texte source.
+  const current=editorNode(),area=document.getElementById('transcript-editable');
+  if(current&&area){
+    const pane=document.getElementById('transcript-reading'),top=pane?.scrollTop||0;
+    if(document.activeElement===area)area.dataset.identityRefresh='1';
+    else{rebuildEditableTranscript(current.value);if(transcriptFindOpen())renderTranscriptFind(false);if(pane)pane.scrollTop=top;}
+  }
+  peopleNotice();
+  // Un brouillon antérieur à la mise à jour reste visible. Il est sauvegardé
+  // uniquement via le même processus local que toute modification.
+  if(transcriptDirty())queueSave();
+}
+installDynamicEditing();
+
 </script></body></html>"""
     values = {"WATCH": safe(watch_url(vid)) if vid else "#", "EMBED": safe(iframe_src), "STATUS": status,
               "VIDEO_ID": safe(vid), "ANALYZED_ID": safe(vid) if not preview else "", "HISTORICAL_PERIOD":period_html,"WIKI_SUBJECT":wiki_button,
@@ -8420,8 +8985,19 @@ window.eclaireurUpdate=function(payload){
     return re.sub(r"__([A-Z_]+)__", lambda m: values[m.group(1)], template)
 
 
+def pending_record_for(vid):
+    pending=st.session_state.get("excel_pending")
+    return pending if isinstance(pending,dict) and pending.get("id")==vid else None
+
+
+def writes_blocked():
+    """Une seule fiche non confirmée à la fois, sans bloquer la consultation."""
+    state=st.session_state
+    return bool(state.get("excel_pending") or state.get("excel_read_error") or state.get("analysis_job") or state.get("identity_job"))
+
+
 def set_current(record: dict, restore=False):
-    st.session_state.current = record
+    st.session_state.current = pending_record_for(record.get("id")) or record
     st.session_state.restored_snapshot = bool(restore)
     st.session_state.video_seek = None
     st.session_state.video_seek_name = ""
@@ -8434,20 +9010,75 @@ def split_names(value: str) -> list[str]:
     return list(dict.fromkeys(name.strip() for name in re.split(r"[,;\n]+", value) if name.strip()))[:50]
 
 
-def autosave_analysis(record,status):
+def excel_save_error(exc):
+    if isinstance(exc,PermissionError):
+        detail="Accès refusé au fichier ou au dossier. Vérifiez les permissions et, si nécessaire, fermez Excel."
+    else:
+        detail=" ".join(str(exc).split())[:300] or "Aucun détail fourni."
+    # Identifier la véritable erreur dans le journal Streamlit et dans l'interface.
+    print(f"Éclaireur : sauvegarde Excel échouée ({type(exc).__name__}) : {detail}",file=sys.stderr,flush=True)
+    return f"Sauvegarde Excel non confirmée ({type(exc).__name__}) : {detail}"
+
+
+def autosave_analysis(record,status,incremental=None):
     """Persiste le résultat complet dans le worker, même si la page change."""
     error=""
     saved=False
     try:
-        save_record(record)
+        if incremental is None:save_record(record)
+        else:save_edited_record(record,status,kind=incremental)
         saved=True
-    except PermissionError:
-        error="Fermez Excel puis cliquez sur Réessayer la sauvegarde."
     except Exception as exc:
-        error=f"Échec de sauvegarde Excel ({type(exc).__name__}). Le classeur précédent est conservé."
+        error=excel_save_error(exc)
     with status["lock"]:
         status["saved"]=saved
         status["save_error"]=error
+
+
+def retry_pending_record(pending,status):
+    """Réessayer l'écriture seule : ne pas relancer l'analyse ni remplacer une version plus récente."""
+    record=copy.deepcopy(pending)
+    try:
+        with LIBRARY_EXPORT_LOCK:
+            stored=next((x for x in load_library() if x["id"]==record["id"]),None)
+            if stored is not None and stored.get("saved_at","")!=record.get("saved_at",""):
+                raise ValueError("Cette fiche a été modifiée dans Excel depuis l'analyse. La copie en attente est conservée pour éviter un écrasement.")
+            autosave_analysis(record,status)
+    except Exception as exc:
+        with status["lock"]:status.update(saved=False,save_error=excel_save_error(exc))
+    return record
+
+
+def start_pending_retry():
+    state=st.session_state
+    pending=state.get("excel_pending")
+    if not pending or state.get("excel_read_error") or state.get("analysis_job") or state.get("identity_job"):return
+    status={"lock":threading.Lock(),"text":"Nouvelle tentative d'enregistrement Excel…"}
+    future=analysis_pool().submit(retry_pending_record,copy.deepcopy(pending),status)
+    state["analysis_job"]={"id":pending["id"],"status":status,"future":future,"kind":"excel_retry"}
+
+
+def open_pending_record():
+    pending=st.session_state.get("excel_pending")
+    if pending:
+        set_current(pending,restore=True)
+        st.session_state["video_url"]=watch_url(pending["id"])
+
+
+def render_pending_save():
+    state=st.session_state
+    pending=state.get("excel_pending")
+    if not pending:return
+    retrying=(state.get("analysis_job") or {}).get("kind")=="excel_retry"
+    title=pending.get("title") or pending["id"]
+    st.warning(f"Fiche en attente d'enregistrement : {title}. Les onglets et la bibliothèque restent consultables. Les nouvelles écritures sont temporairement suspendues pour protéger cette fiche.")
+    detail=state.get("excel_pending_error") or state.get("library_save_notice")
+    if detail:st.caption(detail)
+    a,b,c=st.columns([1,1,1.3])
+    with a:st.button("Enregistrement en cours…" if retrying else "Réessayer la sauvegarde",key="retry_excel_pending",on_click=start_pending_retry,disabled=retrying or bool(state.get("excel_read_error") or state.get("analysis_job") or state.get("identity_job")),use_container_width=True)
+    with b:st.button("Ouvrir la fiche en attente",key="open_excel_pending",on_click=open_pending_record,use_container_width=True)
+    with c:
+        st.download_button("Télécharger une copie de secours",data=json.dumps(pending,ensure_ascii=False,indent=2),file_name=f"eclaireur_fiche_{pending['id']}.json",mime="application/json",key="download_excel_pending",use_container_width=True)
 
 
 @st.cache_resource(show_spinner=False)
@@ -8506,6 +9137,7 @@ def analysis_worker(vid,existing,status):
                 else:record.pop(field,None)
         record["analysis_finished_at"]=datetime.now().astimezone().isoformat(timespec="seconds")
         stage("Enregistrement dans la bibliothèque…")
+        record["people_analysis_stale"]=False
         autosave_analysis(record,status)
         return record
     # Repart toujours du texte YouTube, jamais de corrections successives.
@@ -8549,6 +9181,7 @@ def analysis_worker(vid,existing,status):
     # Fin effective des recherches, horodatée selon l'heure locale du PC.
     record["analysis_finished_at"]=datetime.now().astimezone().isoformat(timespec="seconds")
     stage("Enregistrement dans la bibliothèque…")
+    record["people_analysis_stale"]=False
     autosave_analysis(record,status)
     return record
 
@@ -8744,17 +9377,24 @@ def transcript_edit_worker(vid,existing,status,text,nonce,mode="regenerate"):
     record.pop("transcript_save_error",None)
     record["transcript_edit_nonce"]=nonce
     record["transcript_edit_action"]=mode
-    # Enregistrer le texte et les identités recalculées ensemble, sans recherche externe.
-    for field in ("manual_people_exact","people_signature","verified_person_details","verified_people","verification_signature","verification_note"):
-        record.pop(field,None)
-    if record.get("manual_people") is not None:
-        record["archived_manual_people"]=record.pop("manual_people")
-    with status["lock"]:status["text"]="Régénération des personnes mentionnées…"
-    ensure_people(record)
-    record["ocr_people"]=recover_screen_people(record)
-    ensure_keywords(record)
-    with status["lock"]:status["text"]="Enregistrement de la transcription et des personnes…"
-    autosave_analysis(record,status)
+    if mode in ("save","punctuate"):
+        record["people_analysis_stale"]=True
+        with status["lock"]:status["text"]="Sauvegarde du texte dans Excel…"
+        autosave_analysis(record,status,incremental="transcript_only")
+        return record
+    # Actualisation demandée en ouvrant l'onglet Personnes mentionnées.
+    if people_need_refresh(record):
+        for field in ("manual_people_exact","people_signature","verified_person_details","verified_people","verification_signature","verification_note"):
+            record.pop(field,None)
+        if record.get("manual_people") is not None:
+            record["archived_manual_people"]=record.pop("manual_people")
+        with status["lock"]:status["text"]="Actualisation des personnes mentionnées…"
+        ensure_people(record)
+        record["ocr_people"]=recover_screen_people(record)
+        ensure_keywords(record)
+    record["people_analysis_stale"]=False
+    with status["lock"]:status["text"]="Enregistrement des personnes dans Excel…"
+    autosave_analysis(record,status,incremental="people")
     return record
 
 
@@ -8775,12 +9415,13 @@ def ocr_edit_worker(vid,existing,status,text,nonce,mode="ocr_save"):
         record.pop(field,None)
     with status["lock"]:status["text"]="Actualisation des personnes mentionnées…"
     ensure_people(record)
+    record["people_analysis_stale"]=False
     record["ocr_people"]=recover_screen_people(record)
     with status["lock"]:status["text"]="Enregistrement de la transcription OCR et des personnes…"
     record.pop("ocr_save_error",None)
     record["ocr_edit_nonce"]=nonce
     record["ocr_edit_action"]="save" if mode=="ocr_save" else "regenerate"
-    autosave_analysis(record,status)
+    autosave_analysis(record,status,incremental="ocr")
     return record
 
 
@@ -8793,7 +9434,7 @@ def submit_identity_edit():
         nonce=payload.get("nonce");kind=payload.get("kind");name=payload.get("name")
         if payload.get("id")!=vid or not existing or existing.get("id")!=vid or not isinstance(nonce,str) or not nonce.isdigit():
             raise ValueError("Vidéo non analysée ou demande invalide.")
-        if st.session_state.get("analysis_job") or st.session_state.get("identity_job"):
+        if writes_blocked():
             raise ValueError("Une tâche est déjà en cours. Réessayez.")
         if kind not in {"prenom","identite","exclusion"} or not isinstance(name,str) or not 1<=len(name)<=85:
             raise ValueError("Nom invalide.")
@@ -8850,7 +9491,7 @@ def identity_signal_panel():
     if text_job and text_job.get("kind")=="transcript_edit" and text_job["future"].done():
         finish_text_edit_job(text_job)
         text_job=None
-    busy=bool(st.session_state.get("analysis_job") or st.session_state.get("identity_job"))
+    busy=writes_blocked()
     st.text_input("Correction du dictionnaire",key="identity_signal",
                   on_change=submit_identity_edit,label_visibility="collapsed",disabled=busy)
     st.text_input("Signal de transcription",key="transcript_signal",
@@ -8886,7 +9527,10 @@ def identity_signal_panel():
 
 
 def submit_transcript_edit():
-    if st.session_state.get("analysis_job") or st.session_state.get("identity_job"):return
+    if writes_blocked():
+        # L'interface attend que le signal redevienne disponible avant d'émettre.
+        st.session_state["transcript_signal"]=""
+        return
     try:
         payload=json.loads(st.session_state.get("transcript_signal",""))
         st.session_state["transcript_signal"]=""
@@ -8977,15 +9621,28 @@ def update_analysis_job():
             st.markdown(analysis_progress_html(label,detail,done,total),unsafe_allow_html=True)
         return False
     st.session_state.pop("analysis_job",None)
+    retry=job.get("kind")=="excel_retry"
     try:record=future.result()
     except Exception as exc:
-        st.session_state["analysis_error"]="Analyse interrompue : "+str(exc)[:180]
+        if retry:
+            st.session_state["excel_pending_error"]=excel_save_error(exc)
+        else:
+            st.session_state["analysis_error"]="Analyse interrompue : "+str(exc)[:180]
     else:
         save_error=job["status"].get("save_error","")
-        if save_error and not job["status"].get("saved"):
-            st.session_state["excel_pending"]=record
-            if record.get("transcript_edit_action")=="punctuate" and job.get("kind")=="transcript_edit":
-                record=dict(record, punctuation_done=False)
+        saved=bool(job["status"].get("saved"))
+        if retry and not saved:
+            st.session_state["excel_pending_error"]=save_error or "Écriture Excel non confirmée."
+            return True
+        if save_error and not saved:
+            st.session_state["excel_pending"]=copy.deepcopy(record)
+            st.session_state["excel_pending_error"]=save_error
+            st.session_state["discovery_waiting"]=False
+            st.session_state.pop("discovery_pending",None)
+        elif retry and saved:
+            st.session_state.pop("excel_pending",None)
+            st.session_state.pop("excel_pending_error",None)
+            st.session_state.pop("library_snapshot",None)
         if job.get("kind")!="dates":
             st.session_state["library_save_notice"]=save_error
         try: live_id=video_id(st.session_state.get("video_url",""))
@@ -9002,6 +9659,13 @@ def result_bridge_html(record,entries,preview,identity_nonce=None,text_nonce=Non
     markup=compact_dashboard_html(record,entries,preview=preview)
     encoded=base64.b64encode(markup.encode("utf-8")).decode("ascii")
     revision=hashlib.sha256(markup.encode("utf-8")).hexdigest()
+    script=markup.rsplit("<script>",1)[-1].split("</script>",1)[0]
+    # Les fonctions redéfinies sont des fonctions globales ; aucun état JS
+    # existant (lecture, brouillon, opérations en cours) n'est réinitialisé.
+    identity_js=script[script.index("function identityKey("):script.index("function readEditableTranscript(")]
+    list_js=script[script.index("function renderIdentityList("):script.index("function updateIdentityControls(")]
+    dynamic_js=script[script.index("function installDynamicEditing("):]
+    patch=base64.b64encode((identity_js+"\n"+list_js+"\n"+dynamic_js).encode("utf-8")).decode("ascii")
     return f"""<!doctype html><html><body><script>
     const payload={{revision:{json.dumps(revision)},html:new TextDecoder().decode(Uint8Array.from(atob({json.dumps(encoded)}),c=>c.charCodeAt(0)))}};
     const identityNonce={json.dumps(identity_nonce)},textNonce={json.dumps(text_nonce)},textMode={json.dumps(text_mode)};
@@ -9009,6 +9673,15 @@ def result_bridge_html(record,entries,preview,identity_nonce=None,text_nonce=Non
       try{{
         const shell=window.parent.document.querySelector('.st-key-dashboard_full iframe');
         if(shell&&shell.contentWindow){{
+          if(shell.contentWindow.eclaireurDynamicVersion!=='dynamic-20270102-1'){{
+            const doc=shell.contentDocument;
+            if(doc&&doc.getElementById('transcript-editor')&&typeof shell.contentWindow.eclaireurUpdate==='function'){{
+              const patch=doc.createElement('script');
+              patch.textContent=new TextDecoder().decode(Uint8Array.from(atob({json.dumps(patch)}),c=>c.charCodeAt(0)));
+              doc.head.appendChild(patch);patch.remove();
+            }}
+          }}
+
           if(identityNonce!==null&&typeof shell.contentWindow.eclaireurIdentityUpdate==='function')
             return shell.contentWindow.eclaireurIdentityUpdate(payload,identityNonce);
           if(textNonce!==null&&typeof shell.contentWindow.eclaireurTextUpdate==='function')
@@ -9607,7 +10280,7 @@ def analysis_result_panel():
     # interaction normale. Le HTML lourd ne transite plus toutes les secondes.
     if st.session_state.get("analysis_error"):
         st.caption(st.session_state["analysis_error"])
-    if st.session_state.get("library_save_notice"):
+    if st.session_state.get("library_save_notice") and not st.session_state.get("excel_pending"):
         st.warning(st.session_state["library_save_notice"])
     try:preview_id=video_id(st.session_state.get("video_url",""))
     except (ValueError,UnicodeError):preview_id=""
@@ -9615,12 +10288,12 @@ def analysis_result_panel():
     active=bool(record and record["id"]==preview_id)
     if active:
         if (not st.session_state.get("restored_snapshot") and record.get("related") and record.get("related_dates_version")!=1 and
-            not st.session_state.get("analysis_job") and not st.session_state.get("identity_job")):
+            not writes_blocked()):
             start_saved_date_update(record)
         if "topic_keywords" not in record and record.get("manual_keywords") is None:ensure_keywords(record)
         fixed=confirmed_caption(record)
         if fixed is not None and st.button("Corriger à 14:40 · Monique Chatenet — Historienne",
-                                           disabled=bool(st.session_state.get("analysis_job"))):
+                                           disabled=writes_blocked()):
             status={"lock":threading.Lock()}
             autosave_analysis(fixed,status)
             if status["saved"]:
@@ -9656,7 +10329,7 @@ def cancel_discovery_wait():
 
 def submit_analysis():
     """Callback exécuté avant le rendu du bouton : il est grisé dès le clic."""
-    if st.session_state.get("analysis_job") or st.session_state.get("identity_job"):
+    if writes_blocked():
         return
     cancel_discovery_wait()
     try:
@@ -9755,7 +10428,7 @@ def manual_ocr_worker(vid, existing, status, sec):
 
 
 def submit_manual_ocr(from_player=False):
-    if st.session_state.get("analysis_job") or st.session_state.get("identity_job"):return
+    if writes_blocked():return
     try:
         vid=video_id(st.session_state.get("video_url",""))
         raw=st.session_state.get("manual_ocr_time", "").strip()
@@ -9777,7 +10450,7 @@ def submit_manual_ocr(from_player=False):
 
 
 def submit_video_ocr(full=False):
-    if st.session_state.get("analysis_job") or st.session_state.get("identity_job"): return
+    if writes_blocked():return
     cancel_discovery_wait()
     try: vid = video_id(st.session_state.get("video_url", ""))
     except (ValueError, UnicodeError):
@@ -9833,6 +10506,10 @@ def discovery_choice(library,rows):
 
 def request_discovery():
     st.session_state["page"]="Explorer"
+    if st.session_state.get("excel_pending"):
+        open_pending_record()
+        return
+    if st.session_state.get("excel_read_error"):return
     st.session_state["discovery_error"]=""
     try:library=load_library()
     except (OSError,sqlite3.Error):library=[]
@@ -9846,7 +10523,7 @@ def request_discovery():
 
 @st.fragment(run_every=1.0)
 def discovery_light_poll():
-    if not st.session_state.get("discovery_waiting"):return
+    if st.session_state.get("excel_pending") or st.session_state.get("excel_read_error") or not st.session_state.get("discovery_waiting"):return
     rows,running=discovery_snapshot()
     try:library=load_library()
     except (OSError,sqlite3.Error):library=[]
@@ -10201,7 +10878,7 @@ def channel_controls():
             name=choices[cid][0]
             st.markdown(f"[Vérifier la chaîne sur YouTube](https://www.youtube.com/channel/{cid})")
             st.caption("Import des vidéos de plus de 15 minutes, hors Shorts et extraits repérés dans les titres. Seules les durées manquantes sont complétées sur les fiches existantes.")
-            if st.button("Récupérer tout",type="primary",disabled=bool(state.get("analysis_job") or state.get("excel_pending"))):
+            if st.button("Récupérer tout",type="primary",disabled=writes_blocked()):
                 state.pop("channel_notice",None)
                 try:
                     with st.spinner("Lecture du catalogue YouTube…"):
@@ -10418,7 +11095,7 @@ def render_library(library):
     with sorting:
         mode=st.selectbox("Trier la bibliothèque",["Dernière modification","Première modification","Transcription • 0 en premier",*WATCH_SORTS,*LIBRARY_DATE_SORTS,"Siècles croissants","Siècles décroissants"],
                           key="library_sort_mode",label_visibility="collapsed")
-    if st.session_state.get("library_save_notice"):
+    if st.session_state.get("library_save_notice") and not st.session_state.get("excel_pending"):
         st.warning(st.session_state["library_save_notice"])
     if st.session_state.get("analysis_job"):
         analysis_light_poll()
@@ -10469,7 +11146,7 @@ def render_library(library):
                 if st.button("Ouvrir", key=f'open_{item["id"]}', use_container_width=True):
                     open_library_item(item)
                 if st.button("Supprimer", key=f'delete_{item["id"]}', use_container_width=True,
-                             disabled=(st.session_state.get("analysis_job") or {}).get("id")==item["id"]):
+                             disabled=writes_blocked()):
                     try:remove_record(item["id"])
                     except Exception as exc:
                         st.error(f"Suppression impossible. Fermez Excel. {exc}")
@@ -10504,53 +11181,70 @@ def main():
     configure_excel_backup()
     if GH_STATE["base"] is None:
         github_indicator()
+        if GH_STATE.get("error"):
+            st.info("Aucune bibliothèque vide ne sera créée à partir d'un fichier invalide. Si GitHub est également endommagé, restaurez une version antérieure du fichier eclaireur_bibliotheque.xlsx avant de réessayer.")
         return
+    if GH_STATE.get("recovered_notice"):
+        st.success(GH_STATE.pop("recovered_notice"))
     restore_playback_video()
     st.session_state.setdefault("current", None)
     st.session_state.setdefault("revision", 0)
     st.session_state.setdefault("page", "Explorer")
     st.session_state.setdefault("restored_snapshot",False)
+    pending_save=st.session_state.get("excel_pending")
     version=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    refresh=st.session_state.get("ocr_refresh_version")!=version and not st.session_state.get("analysis_job")
+    busy=bool(st.session_state.get("analysis_job") or st.session_state.get("identity_job"))
+    refresh=st.session_state.get("ocr_refresh_version")!=version and not busy and not pending_save
     try:
-        if refresh:
-            migrated=migrate_library()
-            if migrated is not None:
-                st.success(f"{migrated} fiche(s) transférée(s) et vérifiée(s) dans eclaireur_bibliotheque.xlsx. La base SQLite originale est intacte.")
-            ensure_dictionary_sheet()
-            refresh_dictionary()
-            refresh_saved_ocr()
-            if GH_STATE.get("error"):
-                github_indicator()
-                return
-            st.session_state["ocr_refresh_version"]=version
+        # Le dernier instantané vérifié reste lisible pendant une écriture longue.
+        if busy and "library_snapshot" in st.session_state:
+            library=st.session_state["library_snapshot"]
         else:
-            refresh_dictionary()
-        library=load_library()
+            if not LIBRARY_XLSX.exists() and GH_STATE.get("count",0)>0:
+                raise FileNotFoundError("Classeur local absent : récupérez la copie GitHub vérifiée, sans créer de classeur vide.")
+            if refresh:
+                migrated=migrate_library()
+                if migrated is not None:
+                    st.success(f"{migrated} fiche(s) transférée(s) et vérifiée(s) dans eclaireur_bibliotheque.xlsx. La base SQLite originale est intacte.")
+                ensure_dictionary_sheet()
+                refresh_dictionary()
+                refresh_saved_ocr()
+                st.session_state["ocr_refresh_version"]=version
+            elif not pending_save:
+                refresh_dictionary()
+            library=load_library()
+            st.session_state["library_snapshot"]=library
+            st.session_state.pop("excel_read_error",None)
     except ImportError:
         st.error("Installez openpyxl avec python -m pip install openpyxl.")
         return
     except Exception as exc:
-        st.error(f"Bibliothèque Excel indisponible. Fermez Excel et vérifiez le dossier du script. {exc}")
-        return
-    if not GH_STATE.get("error") and not GH_STATE.get("backup_running") and GH_STATE.get("verified")!=git_excel_id(LIBRARY_XLSX.read_bytes()):
-        schedule_excel_backup()
-    pending_save=st.session_state.get("excel_pending")
-    if pending_save:
-        github_indicator()
-        st.warning("Fiche non enregistrée. Fermez Excel et réessayez avant de poursuivre.")
-        if st.button("Réessayer la sauvegarde"):
-            try:
-                save_record(pending_save)
-                if (st.session_state.get("current") or {}).get("id")==pending_save["id"]:
-                    st.session_state.current=pending_save
-                    st.session_state.revision+=1
-            except Exception as exc:st.error(str(exc))
-            else:
-                st.session_state.pop("excel_pending",None)
-                st.session_state["library_save_notice"]=""
+        st.session_state["excel_read_error"]=str(exc)[:250]
+        st.error("Bibliothèque Excel illisible : "+str(exc)[:250]+". Aucun écrasement.")
+        if st.button("Vérifier et récupérer la copie GitHub",key="recover_excel_file",disabled=bool(busy)):
+            with LIBRARY_EXPORT_LOCK:sync_excel_backup(startup=True)
+            if not GH_STATE.get("error"):
+                st.session_state.pop("excel_read_error",None)
+                st.session_state.pop("ocr_refresh_version",None)
                 st.rerun()
-        return
+            else:st.warning(GH_STATE["error"])
+        if not pending_save and "library_snapshot" not in st.session_state:
+            st.info("Conservez le fichier existant. Si la copie GitHub est invalide elle aussi, restaurez un ancien commit contenant un classeur valide.")
+            return
+        library=st.session_state.get("library_snapshot",[])
+        st.warning("Le dernier instantané reste consultable. Les sauvegardes sont suspendues jusqu'à récupération du classeur.")
+    if not busy and not st.session_state.get("excel_read_error") and not GH_STATE.get("error") and not GH_STATE.get("backup_running"):
+        try:
+            if GH_STATE.get("verified")!=git_excel_id(LIBRARY_XLSX.read_bytes()):schedule_excel_backup()
+        except OSError:pass
+    if pending_save:
+        # Compatibilité avec une fiche en attente créée avant cette version.
+        st.session_state.setdefault("excel_pending_error",st.session_state.get("library_save_notice",""))
+        try:live_id=video_id(st.session_state.get("video_url",""))
+        except (ValueError,UnicodeError):live_id=""
+        if live_id==pending_save["id"]:
+            st.session_state.current=pending_save
+            st.session_state.restored_snapshot=True
     if refresh and st.session_state.current:
         current=st.session_state.current
         st.session_state.current=next((x for x in library if x["id"]==current["id"]),current)
@@ -10559,7 +11253,7 @@ def main():
         discovery_snapshot(refresh=True)
         st.session_state["discovery_warmed"]=True
     pending=st.session_state.pop("discovery_pending",None)
-    if pending and st.session_state.page=="Explorer":
+    if pending and not pending_save and not st.session_state.get("excel_read_error") and st.session_state.page=="Explorer":
         apply_discovered_video(pending)
         library=load_library()
     brand, nav = st.columns([3, 2], vertical_alignment="center")
@@ -10577,6 +11271,7 @@ def main():
                  type="primary" if st.session_state.page == "Bibliothèque" else "secondary",
                  on_click=go_library)
 
+    render_pending_save()
     if st.session_state.page == "Bibliothèque":
         sync_playback_video("")
         render_library(library)
@@ -10588,10 +11283,10 @@ def main():
                              label_visibility="collapsed", key="video_url",on_change=cancel_discovery_wait)
     with right:
         st.button("Analyser", use_container_width=True, type="primary",
-                  disabled=bool(st.session_state.get("analysis_job")), on_click=submit_analysis)
+                  disabled=writes_blocked(), on_click=submit_analysis)
     st.markdown("<style>.st-key-metadata_signal,.st-key-ocr_signal,.st-key-transcript_signal,.st-key-identity_signal{position:absolute!important;width:1px!important;height:1px!important;overflow:hidden!important;opacity:0;pointer-events:none}</style>",unsafe_allow_html=True)
-    st.text_input("Signal du lecteur",key="ocr_signal",on_change=submit_manual_ocr,args=(True,),disabled=bool(st.session_state.get("analysis_job")),label_visibility="collapsed")
-    st.text_input("Dates de la fiche",key="metadata_signal",on_change=submit_metadata,disabled=bool(st.session_state.get("analysis_job")),label_visibility="collapsed")
+    st.text_input("Signal du lecteur",key="ocr_signal",on_change=submit_manual_ocr,args=(True,),disabled=writes_blocked(),label_visibility="collapsed")
+    st.text_input("Dates de la fiche",key="metadata_signal",on_change=submit_metadata,disabled=writes_blocked(),label_visibility="collapsed")
     identity_signal_panel()
     try:
         preview_id=video_id(link)
@@ -10600,7 +11295,7 @@ def main():
     sync_playback_video(preview_id)
     if preview_id!=st.session_state.get("last_preview_id"):
         st.session_state["last_preview_id"]=preview_id
-        saved=next((x for x in library if x["id"]==preview_id),None)
+        saved=pending_record_for(preview_id) or next((x for x in library if x["id"]==preview_id),None)
         if saved is not None:
             set_current(saved,restore=True)
     if st.session_state.get("discovery_waiting"):
@@ -10610,7 +11305,7 @@ def main():
     if st.session_state.get("analysis_input_error") and not preview_id:
         st.error(st.session_state["analysis_input_error"])
     st.markdown("<style>.st-key-caption_import_trigger{display:none!important}</style>",unsafe_allow_html=True)
-    if st.button("Ouvrir la fenêtre d’import",key="caption_import_trigger",disabled=bool(st.session_state.get("analysis_job"))):
+    if st.button("Ouvrir la fenêtre d’import",key="caption_import_trigger",disabled=writes_blocked()):
         caption_rescue(preview_id)
     # Le lecteur est un composant invariant, hors du fragment de résultats.
     # Son srcdoc ne change pas lorsque l'analyse se termine.
