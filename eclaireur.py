@@ -42,6 +42,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -1309,6 +1310,25 @@ def transcript_segments(transcript: str) -> list[dict]:
             else:
                 segments.append({"time": None, "text": line.strip()})
     return segments
+
+
+
+def contiguous_transcript_groups(segments):
+    """Texte continu entre sous-titres proches, avec correspondance aux passages."""
+    start=0
+    while start<len(segments):
+        end=start+1
+        while end<len(segments):
+            a,b=segments[end-1]["time"],segments[end]["time"]
+            if a is not None and b is not None and not 0<=b-a<=30:break
+            end+=1
+        group=segments[start:end]
+        offsets=[];pos=0
+        for seg in group:
+            offsets.append(pos)
+            pos+=len(seg["text"])+1
+        yield group," ".join(seg["text"] for seg in group),offsets
+        start=end
 
 
 def name_match(text, name):
@@ -5513,9 +5533,8 @@ def correct_bramly(record):
 def explicit_dictionary_mentions(record):
     return copy.deepcopy(cached_explicit_dictionary_mentions(record.get("transcript",""),DICTIONARY_REVISION))
 
-@lru_cache(maxsize=32)
-def cached_explicit_dictionary_mentions(transcript,revision):
-    """Mentions littérales contrôlées par le dictionnaire, sans déduire d'identité."""
+def explicit_dictionary_variants():
+    """Inventaire cumulatif des identités et des prénoms explicitement autorisés seuls."""
     variants={}
     for name in sorted(DICTIONARY_ALL_TIMES):
         for variant in (name,*DICTIONARY_ALIASES.get(name,())):
@@ -5525,12 +5544,19 @@ def cached_explicit_dictionary_mentions(transcript,revision):
         key=normalized(name)
         if key in STANDALONE_FIRST_NAMES and key not in variants and mask_dictionary_exclusions(name)==name:
             variants[key]=DICTIONARY_ALIAS_MAP.get(key,name)
+    return variants
+
+
+@lru_cache(maxsize=32)
+def cached_explicit_dictionary_mentions(transcript,revision):
+    """Mentions littérales contrôlées par le dictionnaire, sans déduire d'identité."""
+    variants=explicit_dictionary_variants()
     if not variants:return []
     pattern=re.compile(r"(?<!\w)(?:"+"|".join(dictionary_literal_pattern(v) for v in sorted(variants,key=lambda v:(-len(v),v)))+r")(?!\w)")
     found={}
-    for segment in transcript_segments(transcript):
-        body=segment["text"]
-        cleaned=mask_dictionary_exclusions(re.sub(r"\[[^\]\n]*\]",lambda m:" "*len(m[0]),body))
+    for group,body,starts in contiguous_transcript_groups(transcript_segments(transcript)):
+        # Les crochets (bruitages, musique...) interrompent une identité.
+        cleaned=mask_dictionary_exclusions(re.sub(r"\[[^\]\n]*\]",lambda m:"."*len(m[0]),body))
         # Garder aussi la graphie réellement prononcée (accents, traits d’union).
         normalized_body=[];offsets=[]
         for i,char in enumerate(cleaned):
@@ -5540,13 +5566,18 @@ def cached_explicit_dictionary_mentions(transcript,revision):
             canonical=variants.get(hit.group()) or variants.get(key)
             if canonical is None:
                 canonical=next((v for k,v in variants.items() if re.fullmatch(dictionary_literal_pattern(k),hit.group())),None)
-            if not canonical or contextual_nonperson(canonical,body):continue
-            item=found.setdefault(canonical,{"name":canonical,"role":"","context":body,"times":[],"mentions":[],"aliases":[],"dictionary_mentions":[],"explicit":True})
+            if not canonical:continue
             start,end=offsets[hit.start()],offsets[hit.end()-1]+1
             while end<len(body) and unicodedata.combining(body[end]):end+=1
+            first=bisect_right(starts,start)-1
+            last=bisect_right(starts,end-1)-1
+            context=" ".join(seg["text"] for seg in group[first:last+1])
+            if contextual_nonperson(canonical,context):continue
+            item=found.setdefault(canonical,{"name":canonical,"role":"","context":context,"times":[],"mentions":[],"aliases":[],"dictionary_mentions":[],"explicit":True})
             surface=body[start:end]
             if surface not in item["dictionary_mentions"]:item["dictionary_mentions"].append(surface)
-            if segment["time"] is not None:item["times"].append(segment["time"]);item["mentions"].append(segment["time"])
+            stamp=group[first]["time"]
+            if stamp is not None:item["times"].append(stamp);item["mentions"].append(stamp)
     for item in found.values():
         for field in ("times","mentions"):item[field]=sorted(set(item[field]))
     return list(found.values())
@@ -6313,40 +6344,56 @@ def transcript_identity_pattern(entries):
     return "|".join(dict.fromkeys(patterns))
 
 
-def transcript_identity_markup(value,matcher):
-    if matcher is None:return safe(value)
+def transcript_identity_markup(value,pieces):
+    """Le texte original, avec une seule identité éventuellement répartie sur plusieurs passages."""
     out=[];pos=0
-    # Les annotations de sous-titres ne sont jamais des personnes.
-    masked=mask_dictionary_exclusions(re.sub(r"\[[^\]\n]*\]",lambda m:" "*len(m[0]),value))
-    for hit in matcher.finditer(value):
-        if masked[hit.start():hit.end()]!=hit.group():continue
-        out.append(safe(value[pos:hit.start()]))
-        out.append('<strong class="transcript-identity">'+safe(hit.group())+'</strong>')
-        pos=hit.end()
+    for start,end,name,occurrence in pieces:
+        out.append(safe(value[pos:start]))
+        out.append(f'<strong class="transcript-identity" data-identity-name="{safe(name)}" data-identity-occurrence="{occurrence}">{safe(value[start:end])}</strong>')
+        pos=end
     out.append(safe(value[pos:]))
     return "".join(out)
 
 
 def timed_transcript_markup(transcript,identity_pattern=""):
-    """Garder le texte et les retours à la ligne, baliser chaque passage horodaté."""
-    parts=[]
-    current=[]
-    stamp=None
-    matcher=re.compile(r"(?<!\w)(?:"+identity_pattern+r")(?!\w)",re.I) if identity_pattern else None
+    """Garder intégralement le texte et les horodatages ; détecter les noms à travers les lignes."""
+    parts=[];current=[];stamp=None;prefix=0
     def flush():
         if not current:return
-        text=transcript_identity_markup("\n".join(current),matcher)
-        parts.append(text if stamp is None else
-                     f'<span class="transcript-passage" data-transcript-time="{stamp}">{text}</span>')
+        raw="\n".join(current)
+        parts.append({"time":stamp,"raw":raw,"prefix":prefix,"text":raw[prefix:],"pieces":[]})
     for line in transcript.split("\n"):
         hit=re.match(r"^\s*\[?(\d{1,3}:\d{2}(?::\d{2})?)\]?(?:[ \t]+.*)?$",line)
         if hit:
-            flush()
-            current=[]
+            flush();current=[]
             stamp=timestamp_seconds(hit[1])
+            prefix=re.match(r"^\s*\[?\d{1,3}:\d{2}(?::\d{2})?\]?[ \t]*",line).end()
         current.append(line)
     flush()
-    return "\n".join(parts)
+    if identity_pattern:
+        matcher=re.compile(r"(?<!\w)(?:"+identity_pattern+r")(?!\w)",re.I)
+        occurrence=0
+        for group,body,starts in contiguous_transcript_groups(parts):
+            masked=mask_dictionary_exclusions(re.sub(r"\[[^\]\n]*\]",lambda m:"."*len(m[0]),body))
+            for hit in matcher.finditer(body):
+                start,end=hit.span()
+                if masked[start:end]!=hit.group():continue
+                name=" ".join(hit.group().split())
+                occurrence+=1
+                first=bisect_right(starts,start)-1
+                last=bisect_right(starts,end-1)-1
+                for i in range(first,last+1):
+                    part=group[i]
+                    lo=max(0,start-starts[i]);hi=min(len(part["text"]),end-starts[i])
+                    while lo<hi and part["text"][lo].isspace():lo+=1
+                    while hi>lo and part["text"][hi-1].isspace():hi-=1
+                    if lo<hi:part["pieces"].append((lo+part["prefix"],hi+part["prefix"],name,occurrence))
+    rendered=[]
+    for part in parts:
+        text=transcript_identity_markup(part["raw"],part["pieces"])
+        stamp=part["time"]
+        rendered.append(text if stamp is None else f'<span class="transcript-passage" data-transcript-time="{stamp}">{text}</span>')
+    return "\n".join(rendered)
 
 
 # Liste figée du classeur initial, indépendante du tri et des nouveaux imports.
@@ -6579,10 +6626,10 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
     transcript_html=(toolbar+find_panel+f'<div class="transcript-split"><div id="transcript-reading" class="transcript-body">{correction_info}' 
                      f'<pre id="transcript-editable" class="transcript" contenteditable="{ "false" if preview else "plaintext-only" }" '
                      f'role="textbox" aria-label="Transcription modifiable" aria-multiline="true" spellcheck="false" '
-                     f'data-identity-pattern="{safe(identity_pattern)}" data-identity-exclusions="{safe(json.dumps(DICTIONARY_EXCLUSIONS,ensure_ascii=False))}" data-placeholder="Transcription non disponible.">{timed_transcript_markup(transcript,identity_pattern)}</pre>')
+                     f'data-identity-pattern="{safe(identity_pattern)}" data-identity-dictionary="{safe(json.dumps(sorted(explicit_dictionary_variants()),ensure_ascii=False))}" data-identity-exclusions="{safe(json.dumps(DICTIONARY_EXCLUSIONS,ensure_ascii=False))}" data-placeholder="Transcription non disponible.">{timed_transcript_markup(transcript,identity_pattern)}</pre>')
     transcript_html+='</div>'+identity_panel+'</div>'
     transcript_html+=(f'<textarea id="transcript-editor" class="transcript-editor" aria-label="Modifier la transcription" '
-                      f'data-edit-nonce="{safe(record.get("transcript_edit_nonce",""))}" data-identity-error="{safe(record.get("transcript_identity_error",""))}" spellcheck="false" hidden>{safe(transcript)}</textarea>')
+                      f'data-edit-nonce="{safe(record.get("transcript_edit_nonce",""))}" data-identity-error="{safe(record.get("transcript_identity_error",""))}" data-save-error="{safe(record.get("transcript_save_error",""))}" spellcheck="false" hidden>{safe(transcript)}</textarea>')
     if punct_button:
         prepared=punctuate_transcript(transcript,record.get("language",""))
         transcript_html+=f'<textarea hidden id="punctuation-base">{safe(prepared)}</textarea>'
@@ -6596,7 +6643,7 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
               f'<div id="ocr-reading" class="transcript-body"><pre id="ocr-editable" class="transcript" contenteditable="{ "false" if preview else "plaintext-only" }" '
               f'role="textbox" aria-label="Transcription OCR modifiable" aria-multiline="true" spellcheck="false" '
               f'data-placeholder="Aucun texte OCR.">{timed_transcript_markup(ocr_text)}</pre></div>'
-              f'<textarea id="ocr-editor" class="transcript-editor" aria-label="Transcription OCR" data-edit-nonce="{safe(record.get("ocr_edit_nonce",""))}" hidden>{safe(ocr_text)}</textarea>')
+              f'<textarea id="ocr-editor" class="transcript-editor" aria-label="Transcription OCR" data-edit-nonce="{safe(record.get("ocr_edit_nonce",""))}" data-save-error="{safe(record.get("ocr_save_error",""))}" hidden>{safe(ocr_text)}</textarea>')
     related = sort_related_dates([item for item in record.get("related", []) if ID_PATTERN.fullmatch(str(item.get("id", "")))])[:8]
     video_rows = []
     for item in related:
@@ -7315,17 +7362,16 @@ let pendingIdentityName='',pendingIdentityKind='',pendingIdentityBefore=null;
 function previewIdentityCorrection(kind,name){
   const area=document.getElementById('transcript-editable'),editor=document.getElementById('transcript-editor'),pane=document.getElementById('transcript-reading');
   if(!area||!editor)return;
-  pendingIdentityBefore={pattern:area.dataset.identityPattern||'',exclusions:area.dataset.identityExclusions||'[]'};
-  let exclusions=[];
-  try{exclusions=JSON.parse(pendingIdentityBefore.exclusions);}catch(_){}
+  pendingIdentityBefore={pattern:area.dataset.identityPattern||'',dictionary:area.dataset.identityDictionary||'[]',exclusions:area.dataset.identityExclusions||'[]'};
+  let exclusions=[],dictionary=[];
+  try{exclusions=JSON.parse(pendingIdentityBefore.exclusions);dictionary=JSON.parse(pendingIdentityBefore.dictionary);}catch(_){}
   const key=identityKey(name);
   if(kind==='exclusion')exclusions=[...new Set([...exclusions,key])];
   else{
     exclusions=exclusions.filter(term=>identityKey(term)!==key);
-    const literal=identityLiteral(name);
-    // Priorité au nom complet en cas de recouvrement par un prénom.
-    area.dataset.identityPattern=(name.includes(' ')?[literal,pendingIdentityBefore.pattern]:[pendingIdentityBefore.pattern,literal]).filter(Boolean).join('|');
+    dictionary=[...new Set([...dictionary,key])];
   }
+  area.dataset.identityDictionary=JSON.stringify(dictionary);
   area.dataset.identityExclusions=JSON.stringify(exclusions);
   const top=pane?.scrollTop||0;
   rebuildEditableTranscript(editor.value);
@@ -7338,6 +7384,7 @@ function rollbackIdentityPreview(){
   if(area&&editor){
     const top=pane?.scrollTop||0;
     area.dataset.identityPattern=pendingIdentityBefore.pattern;
+    area.dataset.identityDictionary=pendingIdentityBefore.dictionary;
     area.dataset.identityExclusions=pendingIdentityBefore.exclusions;
     rebuildEditableTranscript(editor.value);
     if(transcriptFindOpen())renderTranscriptFind(false);
@@ -7350,12 +7397,15 @@ function renderIdentityList(){
   if(!list||!area)return;
   const filter=identityKey(document.getElementById('identity-filter')?.value);
   const items=new Map(),top=list.scrollTop;
+  let fragmentIndex=0;
   for(const el of area.querySelectorAll('strong.transcript-identity')){
-    const name=el.textContent.trim(),key=identityKey(name);
+    const name=el.dataset.identityName||el.textContent.trim(),key=identityKey(name);
     if(!name)continue;
+    const occurrence=el.dataset.identityOccurrence||('fragment-'+(++fragmentIndex));
     const existing=items.get(key);
-    if(existing)existing.count++;
-    else items.set(key,{name,count:1,el});
+    if(existing){
+      if(!existing.occurrences.has(occurrence)){existing.occurrences.add(occurrence);existing.count++;}
+    }else items.set(key,{name,count:1,el,occurrences:new Set([occurrence])});
   }
   const count=document.getElementById('identity-count');
   if(count)count.textContent=items.size+' forme(s) en gras';
@@ -7453,37 +7503,120 @@ function identityLiteral(value){
   return value.split(/([\s\-‐‑–—]+|['’]\s*)/u).map(part=>
     /^[\s\-‐‑–—]+$/u.test(part)?'[\\s\\-‐‑–—]+':/^['’]\s*$/u.test(part)?"['’]\\s*":part.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('');
 }
-function identityExcludedRanges(value){
-  const ranges=[...value.matchAll(/\[[^\]\n]*\]/gu)].map(m=>[m.index,m.index+m[0].length]);
-  let exclusions=[];
-  try{exclusions=JSON.parse(document.getElementById('transcript-editable')?.dataset.identityExclusions||'[]');}catch(_){}
-  if(!exclusions.length)return ranges;
-  let normalized='', offsets=[], index=0;
+function normalizedIdentityText(value){
+  let normalized='',offsets=[],index=0;
   for(const char of value){
     const part=char.normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase();
     normalized+=part;
     for(let i=0;i<part.length;i++)offsets.push([index,index+char.length]);
+    // Les accents décomposés appartiennent à la dernière lettre.
+    if(!part&&offsets.length)offsets[offsets.length-1][1]=index+char.length;
     index+=char.length;
   }
+  return {normalized,offsets};
+}
+function normalizedIdentityRanges(regex,folded){
+  if(!regex)return [];
+  regex.lastIndex=0;
+  const ranges=[];
+  for(const m of folded.normalized.matchAll(regex)){
+    const last=m.index+m[0].length-1;
+    if(folded.offsets[m.index]&&folded.offsets[last])ranges.push([folded.offsets[m.index][0],folded.offsets[last][1]]);
+  }
+  return ranges;
+}
+function identityDictionaryMatcher(area){
+  try{
+    const names=[...new Set(JSON.parse(area.dataset.identityDictionary||'[]'))].filter(Boolean).sort((a,b)=>b.length-a.length||a.localeCompare(b));
+    if(names.length)return new RegExp('(?<![\\p{L}\\p{N}_])(?:'+names.map(identityLiteral).join('|')+')(?![\\p{L}\\p{N}_])','gu');
+  }catch(_){}
+  return null;
+}
+function identityExcludedRanges(value,folded){
+  const ranges=[...value.matchAll(/\[[^\]\n]*\]/gu)].map(m=>[m.index,m.index+m[0].length]);
+  let exclusions=[];
+  try{exclusions=JSON.parse(document.getElementById('transcript-editable')?.dataset.identityExclusions||'[]');}catch(_){}
+  if(!exclusions.length)return ranges;
+  folded=folded||normalizedIdentityText(value);
   for(const term of exclusions){
     try{
       const regex=new RegExp('(?<![\\p{L}\\p{N}_])'+identityLiteral(term)+'(?![\\p{L}\\p{N}_])','gu');
-      for(const m of normalized.matchAll(regex)){const last=m.index+m[0].length-1;if(offsets[m.index]&&offsets[last])ranges.push([offsets[m.index][0],offsets[last][1]]);}
+      ranges.push(...normalizedIdentityRanges(regex,folded));
     }catch(_){}
   }
   return ranges;
 }
-function appendTranscriptIdentities(node,value,matcher){
-  if(!matcher){node.append(document.createTextNode(value));return;}
-  matcher.lastIndex=0;
-  let hit,pos=0;
-  const excluded=identityExcludedRanges(value);
-  while((hit=matcher.exec(value))!==null){
-    if(excluded.some(([start,end])=>hit.index<end&&hit.index+hit[0].length>start))continue;
-    node.append(document.createTextNode(value.slice(pos,hit.index)));
+function identityBoldRanges(value,matcher,dictionaryMatcher=null){
+  if(!matcher&&!dictionaryMatcher)return [];
+  const folded=dictionaryMatcher?normalizedIdentityText(value):null;
+  const excluded=identityExcludedRanges(value,folded);
+  const hits=[];
+  if(matcher){matcher.lastIndex=0;for(const m of value.matchAll(matcher))hits.push([m.index,m.index+m[0].length]);}
+  if(dictionaryMatcher)hits.push(...normalizedIdentityRanges(dictionaryMatcher,folded));
+  // Prioriser le nom complet et ne jamais oublier les règles des ajouts précédents.
+  hits.sort((a,b)=>a[0]-b[0]||b[1]-a[1]);
+  const result=[];let end=0;
+  for(const hit of hits){
+    if(hit[0]<end||excluded.some(([a,b])=>hit[0]<b&&hit[1]>a))continue;
+    result.push(hit);end=hit[1];
+  }
+  return result;
+}
+function transcriptDisplayParts(text){
+  const parts=[];let stamp=null,prefix=0,lines=[];
+  function flush(){
+    if(!lines.length)return;
+    const raw=lines.join('\n');
+    parts.push({stamp,prefix,raw,text:raw.slice(prefix),pieces:[]});
+    lines=[];
+  }
+  for(const line of String(text||'').split('\n')){
+    const match=line.match(/^\s*\[?(\d{1,3}:\d{2}(?::\d{2})?)\]?(?:[ \t]+.*)?$/);
+    if(match){
+      flush();
+      stamp=match[1].split(':').map(Number).reduce((sum,n)=>sum*60+n,0);
+      prefix=line.match(/^\s*\[?\d{1,3}:\d{2}(?::\d{2})?\]?[ \t]*/)[0].length;
+    }
+    lines.push(line);
+  }
+  flush();return parts;
+}
+function assignTranscriptIdentityPieces(parts,matcher,dictionaryMatcher){
+  if(!matcher&&!dictionaryMatcher)return;
+  let occurrence=0,start=0;
+  while(start<parts.length){
+    let end=start+1;
+    while(end<parts.length){
+      const a=parts[end-1].stamp,b=parts[end].stamp;
+      if(a!==null&&b!==null&&(b<a||b-a>30))break;
+      end++;
+    }
+    const group=parts.slice(start,end),starts=[];let pos=0;
+    for(const part of group){starts.push(pos);pos+=part.text.length+1;}
+    const body=group.map(part=>part.text).join(' ');
+    let first=0;
+    for(const [a,b] of identityBoldRanges(body,matcher,dictionaryMatcher)){
+      const name=body.slice(a,b).trim().replace(/\s+/gu,' '),id=String(++occurrence);
+      while(first+1<group.length&&starts[first+1]<=a)first++;
+      for(let i=first;i<group.length&&starts[i]<b;i++){
+        const part=group[i];
+        let lo=Math.max(0,a-starts[i]),hi=Math.min(part.text.length,b-starts[i]);
+        while(lo<hi&&/\s/u.test(part.text[lo]))lo++;
+        while(hi>lo&&/\s/u.test(part.text[hi-1]))hi--;
+        if(lo<hi)part.pieces.push({start:lo+part.prefix,end:hi+part.prefix,name,id});
+      }
+    }
+    start=end;
+  }
+}
+function appendTranscriptIdentities(node,value,pieces){
+  let pos=0;
+  for(const {start,end,name,id} of pieces){
+    node.append(document.createTextNode(value.slice(pos,start)));
     const strong=document.createElement('strong');
-    strong.className='transcript-identity';strong.textContent=hit[0];node.append(strong);
-    pos=hit.index+hit[0].length;
+    strong.className='transcript-identity';strong.textContent=value.slice(start,end);
+    strong.dataset.identityName=name;strong.dataset.identityOccurrence=id;node.append(strong);
+    pos=end;
   }
   node.append(document.createTextNode(value.slice(pos)));
 }
@@ -7491,31 +7624,28 @@ function rebuildEditableTranscript(text,kind='transcript'){
   const area=document.getElementById(kind==='ocr'?'ocr-editable':'transcript-editable');
   if(!area)return;
   const frag=document.createDocumentFragment();
-  let matcher=null;
+  let matcher=null,dictionaryMatcher=null;
+  if(kind==='transcript'){
+    const editor=document.getElementById('transcript-editor');
+    // La liste complète est nécessaire pour un brouillon ; une transcription
+    // enregistrée utilise normalement la liste de personnes calculée par Python.
+    if(editor&&(String(text||'')!==editor.defaultValue||pendingTranscriptMode==='identity'))dictionaryMatcher=identityDictionaryMatcher(area);
+  }
   if(kind==='transcript'&&area.dataset.identityPattern){
     try{matcher=new RegExp('(?<![\\p{L}\\p{N}_])(?:'+area.dataset.identityPattern+')(?![\\p{L}\\p{N}_])','giu');}catch(_){}
   }
-  let stamp=null, lines=[];
-  function flush(){
-    if(!lines.length)return;
-    const value=lines.join('\n');
-    if(stamp===null)appendTranscriptIdentities(frag,value,matcher);
+  const parts=transcriptDisplayParts(text);
+  assignTranscriptIdentityPieces(parts,matcher,dictionaryMatcher);
+  for(const [i,part] of parts.entries()){
+    if(i)frag.append(document.createTextNode('\n'));
+    if(part.stamp===null)appendTranscriptIdentities(frag,part.raw,part.pieces);
     else{
       const span=document.createElement('span');
-      span.className='transcript-passage';span.dataset.transcriptTime=String(stamp);
-      appendTranscriptIdentities(span,value,matcher);frag.append(span);
+      span.className='transcript-passage';span.dataset.transcriptTime=String(part.stamp);
+      appendTranscriptIdentities(span,part.raw,part.pieces);frag.append(span);
     }
-    lines=[];
   }
-  for(const line of String(text||'').split('\n')){
-    const match=line.match(/^\s*\[?(\d{1,3}:\d{2}(?::\d{2})?)\]?(?:[ \t]+.*)?$/);
-    if(match){
-      if(lines.length){flush();frag.append(document.createTextNode('\n'));}
-      stamp=match[1].split(':').map(Number).reduce((sum,n)=>sum*60+n,0);
-    }
-    lines.push(line);
-  }
-  flush();area.replaceChildren(frag);
+  area.replaceChildren(frag);
   delete area.dataset.identityRefresh;
   if(kind==='ocr'){ocrReadingNode=null;syncOcrPosition();}
   else {transcriptReadingNode=null;syncTranscriptPosition();renderIdentityList();}
@@ -8142,6 +8272,11 @@ window.eclaireurIdentityUpdate=function(payload,nonce){
   if(pendingTranscriptMode!=='identity'||pendingTranscriptNonce!==nonce)return true;
   return window.eclaireurUpdate(payload);
 };
+window.eclaireurTextUpdate=function(payload,nonce,mode){
+  const pending=mode.startsWith('ocr_')?pendingOcrNonce:pendingTranscriptNonce;
+  if(pending!==nonce)return true;
+  return window.eclaireurUpdate(payload);
+};
 window.eclaireurUpdate=function(payload){
   if(!payload||typeof payload.html!=='string')return false;
   if(payload.revision===appliedRevision)return true;
@@ -8162,14 +8297,16 @@ window.eclaireurUpdate=function(payload){
   const sameVideo=analyzedId===analyzed&&!!analyzed;
   const oldOcr=document.getElementById('ocr-editor'),nextOcr=incoming.getElementById('ocr-editor');
   const ocrAcknowledged=!!pendingOcrNonce&&nextOcr?.dataset.editNonce===pendingOcrNonce;
-  const newerOcrDraft=ocrAcknowledged&&oldOcr&&oldOcr.value!==pendingOcrText;
+  const ocrSaveError=ocrAcknowledged&&nextOcr?.dataset.saveError;
+  const newerOcrDraft=ocrAcknowledged&&oldOcr&&(oldOcr.value!==pendingOcrText||!!ocrSaveError);
   const ocrFocused=document.activeElement?.id==='ocr-editable';
   const keepOcr=sameVideo&&oldOcr&&nextOcr&&((!ocrAcknowledged&&(ocrDirty()||!!pendingOcrNonce||ocrFocused))||(ocrAcknowledged&&newerOcrDraft));
   const ocrReading=document.getElementById('ocr-reading'),ocrReadingTop=sameVideo&&ocrReading?ocrReading.scrollTop:0;
   const acknowledged=!!pendingTranscriptNonce&&nextEditor?.dataset.editNonce===pendingTranscriptNonce;
-  const newerDraft=acknowledged&&oldEditor&&oldEditor.value!==pendingTranscriptText;
   const identityAck=acknowledged&&pendingTranscriptMode==='identity';
   const identityError=identityAck&&nextEditor?.dataset.identityError;
+  const textSaveError=acknowledged&&!identityAck&&nextEditor?.dataset.saveError;
+  const newerDraft=acknowledged&&oldEditor&&(oldEditor.value!==pendingTranscriptText||!!textSaveError);
   const identityListTop=sameVideo?document.getElementById('identity-list')?.scrollTop||0:0;
   const identityFilter=sameVideo?document.getElementById('identity-filter')?.value||'':'';
   const identityField=sameVideo?document.getElementById('identity-name')?.value||'':'';
@@ -8205,13 +8342,12 @@ window.eclaireurUpdate=function(payload){
   });
   if(keepDraft){
     const area=document.getElementById('transcript-editable'),nextArea=incoming.getElementById('transcript-editable');
-    let incomingPattern=nextArea?.dataset.identityPattern||'';
-    if(identityAck&&!identityError&&newerDraft&&pendingIdentityKind!=='exclusion'&&pendingIdentityName){
-      const literal=identityLiteral(pendingIdentityName);
-      incomingPattern=(pendingIdentityName.includes(' ')?[literal,incomingPattern]:[incomingPattern,literal]).filter(Boolean).join('|');
-    }
-    if(area&&nextArea&&(area.dataset.identityPattern!==incomingPattern||area.dataset.identityExclusions!==nextArea.dataset.identityExclusions)){
+    const incomingPattern=nextArea?.dataset.identityPattern||'',incomingDictionary=nextArea?.dataset.identityDictionary||'[]';
+    // Toujours recharger le dictionnaire COMPLET. Si une réponse intermédiaire
+    // arrive avant l'accusé de réception, conserver l'aperçu de l'opération en cours.
+    if(area&&nextArea&&(!pendingTranscriptNonce||pendingTranscriptMode!=='identity'||identityAck)&&(area.dataset.identityPattern!==incomingPattern||area.dataset.identityDictionary!==incomingDictionary||area.dataset.identityExclusions!==nextArea.dataset.identityExclusions||identityAck)){
       area.dataset.identityPattern=incomingPattern;
+      area.dataset.identityDictionary=incomingDictionary;
       area.dataset.identityExclusions=nextArea.dataset.identityExclusions||'[]';
       if(focused)area.dataset.identityRefresh='1';
       else {rebuildEditableTranscript(oldEditor.value);if(transcriptFindOpen())renderTranscriptFind(false);}
@@ -8242,7 +8378,7 @@ window.eclaireurUpdate=function(payload){
   if(acknowledged||!sameVideo){
     pendingTranscriptNonce='';pendingTranscriptMode='';pendingTranscriptText='';
   }
-  if(keepDraft||acknowledged)updateTranscriptControls(identityAck?(identityError|| (newerDraft?'Dictionnaire actualisé · Texte non sauvegardé.':'Dictionnaire et personnes actualisés.')):acknowledged&&!newerDraft?'Transcription sauvegardée · Personnes actualisées.':'');
+  if(keepDraft||acknowledged)updateTranscriptControls(textSaveError||(identityAck?(identityError|| (newerDraft?'Dictionnaire actualisé · Texte non sauvegardé.':'Dictionnaire et personnes actualisés.')):acknowledged&&!newerDraft?'Transcription sauvegardée · Personnes actualisées.':''));
   analyzedId=analyzed;
   document.body.dataset.analyzed=analyzedId;
   // setPreview ne touche à src que si l'identifiant de la vidéo change.
@@ -8264,7 +8400,7 @@ window.eclaireurUpdate=function(payload){
     updateIdentityControls(identityError||('« '+pendingIdentityName+' » : enregistré dans Excel. GitHub en arrière-plan.'));
     pendingIdentityName='';pendingIdentityKind='';pendingIdentityBefore=null;
   }else if(!sameVideo){pendingIdentityName='';pendingIdentityKind='';pendingIdentityBefore=null;}
-  updateOcrControls(ocrAcknowledged&&!newerOcrDraft?'Transcription OCR sauvegardée · Personnes actualisées.':'');
+  updateOcrControls(ocrSaveError||(ocrAcknowledged&&!newerOcrDraft?'Transcription OCR sauvegardée · Personnes actualisées.':''));
   appliedRevision=payload.revision;
   fitDashboard();fitVideo();
   return true;
@@ -8605,6 +8741,7 @@ def transcript_edit_worker(vid,existing,status,text,nonce,mode="regenerate"):
     if record.get("transcript_manual") is not None:
         discard_original_transcript(record)
     record.pop("transcript_identity_error",None)
+    record.pop("transcript_save_error",None)
     record["transcript_edit_nonce"]=nonce
     record["transcript_edit_action"]=mode
     # Enregistrer le texte et les identités recalculées ensemble, sans recherche externe.
@@ -8640,6 +8777,7 @@ def ocr_edit_worker(vid,existing,status,text,nonce,mode="ocr_save"):
     ensure_people(record)
     record["ocr_people"]=recover_screen_people(record)
     with status["lock"]:status["text"]="Enregistrement de la transcription OCR et des personnes…"
+    record.pop("ocr_save_error",None)
     record["ocr_edit_nonce"]=nonce
     record["ocr_edit_action"]="save" if mode=="ocr_save" else "regenerate"
     autosave_analysis(record,status)
@@ -8663,6 +8801,7 @@ def submit_identity_edit():
         future=analysis_pool().submit(identity_edit_worker,vid,existing,status,nonce,kind,name)
         st.session_state["identity_job"]={"id":vid,"status":status,"future":future}
         st.session_state.pop("identity_bridge",None)
+        st.session_state.pop("text_edit_bridge",None)
     except (ValueError,TypeError,AttributeError,UnicodeError) as exc:
         # Accuser réception même en cas de refus pour ne pas laisser le panneau bloqué.
         if isinstance(locals().get("nonce"),str) and isinstance(locals().get("existing"),dict):
@@ -8674,19 +8813,58 @@ def submit_identity_edit():
             st.session_state["identity_bridge"]={"html":result_bridge_html(record,display_people(record),preview=False,identity_nonce=record["transcript_edit_nonce"]),"until":time.monotonic()+6}
 
 
+def finish_text_edit_job(job):
+    """Publier un résultat ciblé ; sur erreur garder le fichier et le brouillon."""
+    st.session_state.pop("analysis_job",None)
+    mode=job["mode"];nonce=job["nonce"]
+    current=st.session_state.get("current")
+    if not current or current.get("id")!=job["id"]:return
+    try:
+        record=job["future"].result()
+        if not job["status"].get("saved"):
+            raise RuntimeError(job["status"].get("save_error") or "Écriture Excel non confirmée.")
+    except Exception as exc:
+        record=copy.deepcopy(current)
+        error="Sauvegarde non confirmée : "+str(exc)[:180]+" · Brouillon conservé, réessayez."
+        if mode.startswith("ocr_"):
+            record["ocr_edit_nonce"]=nonce
+            record["ocr_save_error"]=error
+        else:
+            record["transcript_edit_nonce"]=nonce
+            record["transcript_edit_action"]=mode
+            record["transcript_save_error"]=error
+    else:
+        st.session_state["library_save_notice"]=""
+        st.session_state.restored_snapshot=True
+    refresh_dictionary()
+    st.session_state.current=record
+    st.session_state.revision+=1
+    st.session_state["text_edit_bridge"]={"html":result_bridge_html(record,display_people(record),preview=False,text_nonce=nonce,text_mode=mode),"until":time.monotonic()+10}
+
+
 @st.fragment(run_every=0.75)
 def identity_signal_panel():
     # Le widget et son accusé de réception résident dans un fragment indépendant.
     # L'iframe contenant le lecteur, la transcription et le texte reste disponible.
+    text_job=st.session_state.get("analysis_job")
+    if text_job and text_job.get("kind")=="transcript_edit" and text_job["future"].done():
+        finish_text_edit_job(text_job)
+        text_job=None
+    busy=bool(st.session_state.get("analysis_job") or st.session_state.get("identity_job"))
     st.text_input("Correction du dictionnaire",key="identity_signal",
-                  on_change=submit_identity_edit,label_visibility="collapsed",
-                  disabled=bool(st.session_state.get("analysis_job") or st.session_state.get("identity_job")))
+                  on_change=submit_identity_edit,label_visibility="collapsed",disabled=busy)
+    st.text_input("Signal de transcription",key="transcript_signal",
+                  on_change=submit_transcript_edit,label_visibility="collapsed",disabled=busy)
+    if text_job and text_job.get("kind")=="transcript_edit":
+        with text_job["status"]["lock"]:label=text_job["status"]["text"]
+        st.caption("⏳ "+label+" · Les onglets restent consultables.")
     job=st.session_state.get("identity_job")
     if job is not None and job["future"].done():
         st.session_state.pop("identity_job",None)
         record=job["future"].result()
         current=st.session_state.get("current")
         if current and current.get("id")==record["id"]:
+            refresh_dictionary()
             st.session_state.current=record
             st.session_state.revision+=1
             st.session_state["identity_bridge"]={"html":result_bridge_html(record,display_people(record),preview=False,identity_nonce=record["transcript_edit_nonce"]),"until":time.monotonic()+6}
@@ -8699,6 +8877,12 @@ def identity_signal_panel():
     if response and not job and current.get("transcript_edit_action")=="identity" and current.get("id")==video_id(st.session_state.get("video_url","")):
         import streamlit.components.v1 as components
         components.html(response["html"],height=0,scrolling=False)
+    text_response=st.session_state.get("text_edit_bridge")
+    if text_response:
+        if time.monotonic()>text_response["until"]:st.session_state.pop("text_edit_bridge",None)
+        elif not busy:
+            import streamlit.components.v1 as components
+            components.html(text_response["html"],height=0,scrolling=False)
 
 
 def submit_transcript_edit():
@@ -8726,7 +8910,8 @@ def submit_transcript_edit():
     else:
         worker=ocr_edit_worker if mode.startswith("ocr_") else transcript_edit_worker
         future=analysis_pool().submit(worker,vid,existing,status,text,nonce,mode)
-    st.session_state["analysis_job"]={"id":vid,"status":status,"future":future,"kind":"transcript_edit"}
+    st.session_state["analysis_job"]={"id":vid,"status":status,"future":future,"kind":"transcript_edit","nonce":nonce,"mode":mode}
+    st.session_state.pop("text_edit_bridge",None)
 
 
 def start_analysis(vid,existing):
@@ -8813,20 +8998,22 @@ def update_analysis_job():
     return True
 
 
-def result_bridge_html(record,entries,preview,identity_nonce=None):
+def result_bridge_html(record,entries,preview,identity_nonce=None,text_nonce=None,text_mode=None):
     markup=compact_dashboard_html(record,entries,preview=preview)
     encoded=base64.b64encode(markup.encode("utf-8")).decode("ascii")
     revision=hashlib.sha256(markup.encode("utf-8")).hexdigest()
     return f"""<!doctype html><html><body><script>
     const payload={{revision:{json.dumps(revision)},html:new TextDecoder().decode(Uint8Array.from(atob({json.dumps(encoded)}),c=>c.charCodeAt(0)))}};
-    const identityNonce={json.dumps(identity_nonce)};
+    const identityNonce={json.dumps(identity_nonce)},textNonce={json.dumps(text_nonce)},textMode={json.dumps(text_mode)};
     function deliver(){{
       try{{
         const shell=window.parent.document.querySelector('.st-key-dashboard_full iframe');
         if(shell&&shell.contentWindow){{
           if(identityNonce!==null&&typeof shell.contentWindow.eclaireurIdentityUpdate==='function')
             return shell.contentWindow.eclaireurIdentityUpdate(payload,identityNonce);
-          if(identityNonce===null&&typeof shell.contentWindow.eclaireurUpdate==='function')
+          if(textNonce!==null&&typeof shell.contentWindow.eclaireurTextUpdate==='function')
+            return shell.contentWindow.eclaireurTextUpdate(payload,textNonce,textMode);
+          if(identityNonce===null&&textNonce===null&&typeof shell.contentWindow.eclaireurUpdate==='function')
             return shell.contentWindow.eclaireurUpdate(payload);
         }}
       }}catch(_){{}}
@@ -8835,6 +9022,9 @@ def result_bridge_html(record,entries,preview,identity_nonce=None):
     let tries=0;
     function retry(){{if(!deliver()&&++tries<100)setTimeout(retry,150);}}
     retry();
+    // Un rerender complet peut avoir remplacé le srcdoc juste après le premier
+    // accusé de réception. Le même résultat est alors redistribué sans effet double.
+    if(identityNonce===null&&textNonce===null){{setTimeout(deliver,500);setTimeout(deliver,1500);}}
     </script></body></html>"""
 
 
@@ -9451,6 +9641,7 @@ def analysis_result_panel():
 
 @st.fragment(run_every=2.0)
 def analysis_light_poll():
+    if (st.session_state.get("analysis_job") or {}).get("kind")=="transcript_edit":return
     if update_analysis_job():
         # Le srcdoc du lecteur est invariant et son conteneur conserve le
         # même emplacement. Seul le bridge de résultats reçoit un nouveau HTML.
@@ -10401,7 +10592,6 @@ def main():
     st.markdown("<style>.st-key-metadata_signal,.st-key-ocr_signal,.st-key-transcript_signal,.st-key-identity_signal{position:absolute!important;width:1px!important;height:1px!important;overflow:hidden!important;opacity:0;pointer-events:none}</style>",unsafe_allow_html=True)
     st.text_input("Signal du lecteur",key="ocr_signal",on_change=submit_manual_ocr,args=(True,),disabled=bool(st.session_state.get("analysis_job")),label_visibility="collapsed")
     st.text_input("Dates de la fiche",key="metadata_signal",on_change=submit_metadata,disabled=bool(st.session_state.get("analysis_job")),label_visibility="collapsed")
-    st.text_input("Signal de transcription",key="transcript_signal",on_change=submit_transcript_edit,disabled=bool(st.session_state.get("analysis_job") or st.session_state.get("identity_job")),label_visibility="collapsed")
     identity_signal_panel()
     try:
         preview_id=video_id(link)
@@ -10425,16 +10615,26 @@ def main():
     # Le lecteur est un composant invariant, hors du fragment de résultats.
     # Son srcdoc ne change pas lorsque l'analyse se termine.
     progress_slot=st.container(key="analysis_progress_slot")
-    with st.container(key="result_panel_slot"):
+    result_panel_slot=st.container(key="result_panel_slot")
+    import streamlit.components.v1 as components
+    with st.container(key="dashboard_full"):
+        # Ce srcdoc reste invariant, les modifications ne font que mettre à jour
+        # ses nœuds. Sur le premier rendu d'une fiche connue, fournir les données
+        # existantes au lieu d'un écran « Cliquez sur Analyser ».
+        if "dashboard_bootstrap" not in st.session_state:
+            current=st.session_state.get("current")
+            if current and current.get("id")==preview_id:
+                st.session_state["dashboard_bootstrap"]=compact_dashboard_html(current,display_people(current),preview=False)
+            else:
+                st.session_state["dashboard_bootstrap"]=compact_dashboard_html(new_record(""),[],preview=True)
+        components.html(st.session_state["dashboard_bootstrap"],height=700,scrolling=False)
+    with result_panel_slot:
         result_slot=st.empty()
         with result_slot.container():
             analysis_result_panel()
-    if st.session_state.get("analysis_job"):
+    if st.session_state.get("analysis_job") and st.session_state["analysis_job"].get("kind")!="transcript_edit":
         with progress_slot:
             analysis_light_poll()
-    import streamlit.components.v1 as components
-    with st.container(key="dashboard_full"):
-        components.html(compact_dashboard_html(new_record(""), [], preview=True), height=700, scrolling=False)
 
 
 if __name__ == "__main__":
