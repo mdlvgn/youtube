@@ -66,6 +66,13 @@ def github_state():
 
 GH_STATE=github_state()
 
+@st.cache_resource(show_spinner=False)
+def github_sync_locks():
+    return threading.RLock(),threading.Lock()
+
+GITHUB_SYNC_LOCK,GITHUB_QUEUE_LOCK=github_sync_locks()
+
+
 
 def git_excel_id(content):
     # Identifiant de fichier attendu par l'API Contents de GitHub.
@@ -93,7 +100,8 @@ def configure_excel_backup():
 
 def sync_excel_backup(startup=False):
     from io import BytesIO
-    with LIBRARY_EXPORT_LOCK:
+    # Une sauvegarde réseau ne monopolise plus le verrou du classeur local.
+    with GITHUB_SYNC_LOCK:
         s=GH_STATE
         if not s.get("token"):
             return
@@ -106,12 +114,23 @@ def sync_excel_backup(startup=False):
             if r.status_code!=200:
                 raise RuntimeError(f"Lecture GitHub impossible (HTTP {r.status_code}).")
             return r.content
-        s.update(checked=True,error="Vérification en cours…",verified=None)
+        s.update(checked=True,syncing=True,error="")
         try:
             raw=LIBRARY_XLSX.read_bytes() if LIBRARY_XLSX.exists() else None
             remote=fetch()
             sha=git_excel_id(remote)
             if startup and raw!=remote:
+                # Un redémarrage avant la fin de GitHub ne doit jamais effacer
+                # des ajouts/exclusions du dictionnaire qui sont déjà dans Excel local.
+                if raw:
+                    from openpyxl import load_workbook
+                    def dictionaries(data):
+                        wb=load_workbook(BytesIO(data),read_only=True)
+                        try:return dictionary_rows_from_sheet(wb[DICTIONARY_SHEET]) if DICTIONARY_SHEET in wb.sheetnames else None
+                        finally:wb.close()
+                    local_dictionary,remote_dictionary=dictionaries(raw),dictionaries(remote)
+                    if local_dictionary is not None and remote_dictionary is not None and local_dictionary!=remote_dictionary:
+                        raise RuntimeError("Conflit au démarrage : les dictionnaires Excel local et GitHub diffèrent. Copie locale conservée ; vérifiez les deux versions avant synchronisation.")
                 rows=read_excel_records(BytesIO(remote))
                 local=read_excel_records(BytesIO(raw)) if raw else []
                 by_id={r["id"]:r for r in rows}
@@ -145,6 +164,34 @@ def sync_excel_backup(startup=False):
             s["error"]=str(err) if str(err).startswith(("Lecture GitHub","Conflit","Écriture refusée","Le fichier relu")) else "Erreur de synchronisation."
         except Exception as exc:
             s["error"]=f"Vérification impossible ({type(exc).__name__}). Ne redémarrez pas le site."
+        finally:
+            s["syncing"]=False
+
+
+def schedule_excel_backup():
+    """Un seul envoi à la fois, fusion des demandes rapprochées ; pas d'attente réseau UI."""
+    if not GH_STATE.get("token"):return
+    with GITHUB_QUEUE_LOCK:
+        GH_STATE["backup_requested"]=True
+        if GH_STATE.get("backup_running"):return
+        GH_STATE["backup_running"]=True
+    def run():
+        while True:
+            # Laisser plusieurs corrections successives partager un même envoi.
+            time.sleep(.65)
+            with GITHUB_QUEUE_LOCK:
+                GH_STATE["backup_requested"]=False
+            try:
+                local=git_excel_id(LIBRARY_XLSX.read_bytes())
+                if GH_STATE.get("verified")!=local or GH_STATE.get("error"):
+                    sync_excel_backup()
+            except Exception as exc:
+                GH_STATE["error"]=f"Synchronisation impossible ({type(exc).__name__})."
+            with GITHUB_QUEUE_LOCK:
+                if GH_STATE.get("backup_requested") and not GH_STATE.get("error"):continue
+                GH_STATE["backup_running"]=False
+                return
+    threading.Thread(target=run,name="eclaireur-github-backup",daemon=True).start()
 
 
 @st.fragment(run_every=5.0)
@@ -164,6 +211,8 @@ def github_indicator(show_brand=False):
             local=None
         if s.get("error"):
             st.warning("GitHub non confirmé · "+s["error"])
+        elif s.get("syncing") or s.get("backup_running"):
+            st.caption("Excel local enregistré · GitHub en arrière-plan (ne redémarrez pas encore)…")
         elif local and s.get("verified")==local:
             info=f"🟢 GitHub · {s['count']} vidéos vérifiées sur main · {s['verified_time']} · {local[:8]}"
             if show_brand:
@@ -172,9 +221,10 @@ def github_indicator(show_brand=False):
                 st.caption(info)
         else:
             st.warning("Copie locale non confirmée sur GitHub. Ne redémarrez pas.")
-        if s.get("token") and (s.get("error") or not local or local!=s.get("verified")):
+        if s.get("token") and not (s.get("syncing") or s.get("backup_running")) and (s.get("error") or not local or local!=s.get("verified")):
             if st.button("Réessayer la synchronisation GitHub"):
-                sync_excel_backup(startup=s["base"] is None)
+                if s["base"] is None:sync_excel_backup(startup=True)
+                else:schedule_excel_backup()
                 st.rerun()
     finally:
         LIBRARY_EXPORT_LOCK.release()
@@ -2131,13 +2181,78 @@ def workbook_file_stamp(path):
     except FileNotFoundError:return None
 
 
+def small_excel_rows(path,sheet_name,max_col):
+    """Lire uniquement la feuille ciblée, sans ouvrir les centaines de milliers
+    de lignes d'autres onglets ; support des chaînes inline et partagées."""
+    from zipfile import ZipFile
+    from xml.etree import ElementTree as ET
+    def local(node):return node.tag.rsplit("}",1)[-1]
+    def child(node,tag):return next((x for x in node if local(x)==tag),None)
+    def rich_string(node):
+        if node is None:return ""
+        return "".join((x.text or "") if local(x)=="t" else "".join(y.text or "" for y in x if local(y)=="t") if local(x)=="r" else "" for x in node)
+    with ZipFile(path) as book:
+        try:member=excel_sheet_member(book,sheet_name)
+        except ValueError as exc:
+            if str(exc)==f"Onglet Excel manquant : {sheet_name}":return None
+            raise
+        root=ET.fromstring(book.read(member))
+        data=child(root,"sheetData")
+        if data is None:raise ValueError("Données de feuille Excel absentes.")
+        cells={};needed=set()
+        for row in data:
+            if local(row)!="row":continue
+            for cell in row:
+                if local(cell)!="c":continue
+                match=re.fullmatch(r"([A-Z]+)([1-9]\d*)",cell.get("r",""))
+                if not match:raise ValueError("Coordonnée de cellule Excel invalide.")
+                col=0
+                for c in match[1]:col=col*26+ord(c)-64
+                if col>max_col:continue
+                index=int(match[2]);typ=cell.get("t","n");v=child(cell,"v");f=child(cell,"f")
+                value=v.text if v is not None else None
+                if f is not None:value="="+(f.text or "");typ="str"
+                elif typ=="inlineStr":value=rich_string(child(cell,"is"))
+                elif typ=="s" and value is not None:
+                    value=int(value);needed.add(value)
+                elif typ=="b" and value is not None:value="True" if value=="1" else "False"
+                elif typ=="n" and value is not None:
+                    try:value=str(int(value)) if re.fullmatch(r"[+-]?\d+",value) else str(float(value))
+                    except ValueError:pass
+                cells.setdefault(index,{})[col]=(typ,value)
+        shared={}
+        if needed:
+            if "xl/sharedStrings.xml" not in book.namelist():raise ValueError("Chaînes partagées Excel absentes.")
+            counter=0
+            with book.open("xl/sharedStrings.xml") as stream:
+                for _,node in ET.iterparse(stream,events=("end",)):
+                    if local(node)=="si":
+                        if counter in needed:shared[counter]=rich_string(node)
+                        node.clear();counter+=1
+                        if len(shared)==len(needed):break
+            if len(shared)!=len(needed):raise ValueError("Chaîne partagée Excel introuvable.")
+        result=[]
+        for index in sorted(cells):
+            values=[]
+            for col in range(1,max_col+1):
+                typ,value=cells[index].get(col,("",None))
+                values.append(shared[value] if typ=="s" and value is not None else value)
+            result.append((index,tuple(values)))
+        return result
+
+
 @st.cache_data(show_spinner=False,max_entries=4)
 def cached_dictionary_rows(path,stamp):
-    from openpyxl import load_workbook
-    wb=load_workbook(path,read_only=True)
-    try:
-        return dictionary_rows_from_sheet(wb[DICTIONARY_SHEET]) if DICTIONARY_SHEET in wb.sheetnames else initial_dictionary_rows()
-    finally:wb.close()
+    cells=small_excel_rows(path,DICTIONARY_SHEET,6)
+    if cells is None:return initial_dictionary_rows()
+    if not cells or cells[0]!=(1,DICTIONARY_HEADERS):raise ValueError("Dictionnaire : les six en-têtes doivent rester inchangés.")
+    rows=[]
+    for _,values in cells[1:]:
+        row=tuple(str(v).strip() if v is not None else "" for v in values)
+        if any(row):rows.append(row)
+    result=tuple(rows)
+    parse_dictionary_rows(result)
+    return result
 
 
 def read_dictionary_rows(path):
@@ -2203,10 +2318,18 @@ def profession_rows(wb):
 
 @st.cache_data(show_spinner=False,max_entries=4)
 def cached_professions(path,stamp):
-    from openpyxl import load_workbook
-    wb=load_workbook(path,read_only=True)
-    try:return profession_rows(wb)
-    finally:wb.close()
+    cells=small_excel_rows(path,PROFESSION_SHEET,2)
+    if cells is None:return initial_professions()
+    if not cells or cells[0]!=(1,PROFESSION_HEADERS):raise ValueError("Professions : conservez les colonnes Terme et Catégorie.")
+    result=[]
+    for number,(term,kind) in cells[1:]:
+        word=" ".join(str(term or "").split())
+        if not word:continue
+        category=str(kind or "Profession").strip().casefold()
+        if category not in ("profession","titre") or len(word)>100 or word.startswith("="):
+            raise ValueError(f"Professions, ligne {number} : vérifiez le terme et choisissez Profession ou Titre.")
+        result.append((role_initial(word),category.capitalize()))
+    return result
 
 
 def read_professions(path):
@@ -3192,8 +3315,39 @@ def migrate_library():
         export_library_excel(records)
         return len(records)
 
+def excel_sheet_member(archive,sheet_name):
+    from xml.etree import ElementTree as ET
+    import posixpath
+    book=ET.fromstring(archive.read("xl/workbook.xml"))
+    rels=ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+    for sheet in book.iter():
+        if sheet.tag.rsplit("}",1)[-1]!="sheet" or sheet.get("name")!=sheet_name:continue
+        rel_id=next((v for k,v in sheet.attrib.items() if k.endswith("}id")),None)
+        for rel in rels:
+            if rel.get("Id")==rel_id:
+                target=rel.get("Target","")
+                if rel.get("TargetMode")=="External":raise ValueError("Feuille Excel externe non prise en charge.")
+                member=target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("xl",target))
+                if member not in archive.namelist():raise ValueError("Feuille Excel introuvable.")
+                return member
+    raise ValueError(f"Onglet Excel manquant : {sheet_name}")
+
+
+def excel_store_signature(path):
+    # La feuille Dictionnaire peut changer sans changer une seule fiche.
+    # Le cache des 105 vidéos dépend uniquement des données de la feuille masquée.
+    from zipfile import ZipFile
+    with ZipFile(path) as book:
+        member=excel_sheet_member(book,STORE_SHEET)
+        signature=[(member,book.getinfo(member).CRC,book.getinfo(member).file_size)]
+        if "xl/sharedStrings.xml" in book.namelist():
+            info=book.getinfo("xl/sharedStrings.xml")
+            signature.append((info.filename,info.CRC,info.file_size))
+        return tuple(signature)
+
+
 @st.cache_data(show_spinner=False,max_entries=3)
-def cached_library_records(path,mtime_ns,ctime_ns,size):
+def cached_library_records(path,store_signature):
     records=read_excel_records(path)
     if records is None:raise ValueError("Conversion Excel nécessaire.")
     return records
@@ -3201,9 +3355,7 @@ def cached_library_records(path,mtime_ns,ctime_ns,size):
 
 def load_library():
     with LIBRARY_EXPORT_LOCK:
-        stat=LIBRARY_XLSX.stat()
-        return cached_library_records(str(LIBRARY_XLSX.resolve()),
-                                      stat.st_mtime_ns,stat.st_ctime_ns,stat.st_size)
+        return cached_library_records(str(LIBRARY_XLSX.resolve()),excel_store_signature(LIBRARY_XLSX))
 
 def save_record(record,dictionary_rows=None):
     with LIBRARY_EXPORT_LOCK:
@@ -5359,6 +5511,10 @@ def correct_bramly(record):
 
 
 def explicit_dictionary_mentions(record):
+    return copy.deepcopy(cached_explicit_dictionary_mentions(record.get("transcript",""),DICTIONARY_REVISION))
+
+@lru_cache(maxsize=32)
+def cached_explicit_dictionary_mentions(transcript,revision):
     """Mentions littérales contrôlées par le dictionnaire, sans déduire d'identité."""
     variants={}
     for name in sorted(DICTIONARY_ALL_TIMES):
@@ -5372,7 +5528,7 @@ def explicit_dictionary_mentions(record):
     if not variants:return []
     pattern=re.compile(r"(?<!\w)(?:"+"|".join(dictionary_literal_pattern(v) for v in sorted(variants,key=lambda v:(-len(v),v)))+r")(?!\w)")
     found={}
-    for segment in transcript_segments(record.get("transcript","")):
+    for segment in transcript_segments(transcript):
         body=segment["text"]
         cleaned=mask_dictionary_exclusions(re.sub(r"\[[^\]\n]*\]",lambda m:" "*len(m[0]),body))
         # Garder aussi la graphie réellement prononcée (accents, traits d’union).
@@ -6102,7 +6258,7 @@ def submit_metadata():
         state["metadata_signal"]=""
         existing=state.get("current")
         vid=video_id(state.get("video_url",""))
-        if state.get("analysis_job") or not existing or existing["id"]!=vid or payload["id"]!=vid:
+        if state.get("analysis_job") or state.get("identity_job") or not existing or existing["id"]!=vid or payload["id"]!=vid:
             raise ValueError("Attendez la fin de l’analyse et vérifiez la vidéo.")
         if not payload["nonce"].isdigit():raise ValueError("Enregistrement invalide.")
         record=edit_video_metadata(existing,payload)
@@ -6416,7 +6572,7 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
         '<div class="identity-actions"><select id="identity-kind" aria-label="Type de personne"><option value="prenom">Prénom</option><option value="identite" selected>Identité</option></select>'
         '<button type="submit" class="transcript-btn transcript-primary">Ajouter</button></div>'
         '<button type="button" class="transcript-btn" id="identity-exclude">Exclure ce texte du dictionnaire</button>'
-        '</form><p class="identity-note">Les corrections sont enregistrées dans le dictionnaire Excel et s’appliquent à toutes les vidéos.</p>'
+        '</form><p class="identity-note">Les corrections s’appliquent à toutes les vidéos. Le dictionnaire Excel est enregistré localement, puis synchronisé sur GitHub.</p>'
         '<div class="identity-list-head"><span id="identity-count">Mentions en gras</span><input id="identity-filter" placeholder="Filtrer les noms…" aria-label="Filtrer les personnes"></div>'
         '<div id="identity-list" class="identity-list" aria-live="polite"></div>'
         '<p class="identity-note" id="identity-status" role="status">Cliquez sur un nom pour le retrouver ou sur × pour l’exclure.</p></aside>')
@@ -7155,7 +7311,40 @@ document.addEventListener('change',event=>{
   }
 });
 let pendingTranscriptNonce='', pendingTranscriptMode='', pendingTranscriptText='';
-let pendingIdentityName='';
+let pendingIdentityName='',pendingIdentityKind='',pendingIdentityBefore=null;
+function previewIdentityCorrection(kind,name){
+  const area=document.getElementById('transcript-editable'),editor=document.getElementById('transcript-editor'),pane=document.getElementById('transcript-reading');
+  if(!area||!editor)return;
+  pendingIdentityBefore={pattern:area.dataset.identityPattern||'',exclusions:area.dataset.identityExclusions||'[]'};
+  let exclusions=[];
+  try{exclusions=JSON.parse(pendingIdentityBefore.exclusions);}catch(_){}
+  const key=identityKey(name);
+  if(kind==='exclusion')exclusions=[...new Set([...exclusions,key])];
+  else{
+    exclusions=exclusions.filter(term=>identityKey(term)!==key);
+    const literal=identityLiteral(name);
+    // Priorité au nom complet en cas de recouvrement par un prénom.
+    area.dataset.identityPattern=(name.includes(' ')?[literal,pendingIdentityBefore.pattern]:[pendingIdentityBefore.pattern,literal]).filter(Boolean).join('|');
+  }
+  area.dataset.identityExclusions=JSON.stringify(exclusions);
+  const top=pane?.scrollTop||0;
+  rebuildEditableTranscript(editor.value);
+  if(transcriptFindOpen())renderTranscriptFind(false);
+  if(pane)pane.scrollTop=top;
+}
+function rollbackIdentityPreview(){
+  if(!pendingIdentityBefore)return;
+  const area=document.getElementById('transcript-editable'),editor=document.getElementById('transcript-editor'),pane=document.getElementById('transcript-reading');
+  if(area&&editor){
+    const top=pane?.scrollTop||0;
+    area.dataset.identityPattern=pendingIdentityBefore.pattern;
+    area.dataset.identityExclusions=pendingIdentityBefore.exclusions;
+    rebuildEditableTranscript(editor.value);
+    if(transcriptFindOpen())renderTranscriptFind(false);
+    if(pane)pane.scrollTop=top;
+  }
+  pendingIdentityBefore=null;
+}
 function renderIdentityList(){
   const list=document.getElementById('identity-list'),area=document.getElementById('transcript-editable');
   if(!list||!area)return;
@@ -7204,19 +7393,21 @@ function sendIdentityCorrection(kind,name){
   name=String(name||'').trim();
   if(!name||name.length>85){updateIdentityControls('Saisissez un nom valide (85 caractères maximum).');return;}
   if(!displayedId||displayedId!==analyzedId||pendingTranscriptNonce||pendingOcrNonce)return;
-  pauseVideoForTranscript();
   const editor=document.getElementById('transcript-editor');
   if(!editor)return;
   try{
-    const input=window.parent.document.querySelector('.st-key-transcript_signal input');
+    const input=window.parent.document.querySelector('.st-key-identity_signal input');
     if(!input||input.disabled){updateIdentityControls('Une tâche est en cours. Réessayez ensuite.');return;}
     const nonce=String(Date.now()),setter=Object.getOwnPropertyDescriptor(window.parent.HTMLInputElement.prototype,'value').set;
-    pendingTranscriptNonce=nonce;pendingTranscriptMode='identity';pendingTranscriptText=editor.defaultValue;pendingIdentityName=name;
-    input.focus();setter.call(input,JSON.stringify({id:displayedId,text:editor.defaultValue,nonce,mode:'identity',kind,name}));
+    pendingTranscriptNonce=nonce;pendingTranscriptMode='identity';pendingTranscriptText=editor.defaultValue;pendingIdentityName=name;pendingIdentityKind=kind;
+    previewIdentityCorrection(kind,name);
+    updateTranscriptControls();updateOcrControls();updateIdentityControls('« '+name+' » · Enregistrement Excel en cours…');
+    // La transcription (parfois plusieurs milliers de lignes) ne transite plus par Streamlit.
+    input.focus();setter.call(input,JSON.stringify({id:displayedId,nonce,kind,name}));
     input.dispatchEvent(new window.parent.Event('input',{bubbles:true}));input.blur();
-    updateTranscriptControls();updateOcrControls();updateIdentityControls('Correction de « '+name+' » en cours…');
   }catch(_){
-    pendingTranscriptNonce='';pendingTranscriptMode='';pendingTranscriptText='';pendingIdentityName='';
+    rollbackIdentityPreview();
+    pendingTranscriptNonce='';pendingTranscriptMode='';pendingTranscriptText='';pendingIdentityName='';pendingIdentityKind='';
     updateTranscriptControls();updateIdentityControls('Action indisponible. Réessayez.');
   }
 }
@@ -7248,7 +7439,7 @@ function updateTranscriptControls(message=''){
   updateIdentityControls();
   if(status){
     if(message)status.textContent=message;
-    else if(pending)status.textContent=pendingTranscriptMode==='identity'?'Actualisation du dictionnaire…':pendingTranscriptMode==='punctuate'?'Enregistrement de la ponctuation…':pendingTranscriptMode==='save'?'Sauvegarde et actualisation des personnes…':'Régénération demandée…';
+    else if(pending)status.textContent=pendingTranscriptMode==='identity'?'Enregistrement local…':pendingTranscriptMode==='punctuate'?'Enregistrement de la ponctuation…':pendingTranscriptMode==='save'?'Sauvegarde et actualisation des personnes…':'Régénération demandée…';
     else if(dirty)status.textContent='Modifications non sauvegardées.';
     else status.textContent='';
   }
@@ -7620,7 +7811,7 @@ function updateOcrControls(message=''){
 }
 function sendOcr(mode){
   const editor=document.getElementById('ocr-editor');
-  if(!editor||!displayedId||displayedId!==analyzedId||pendingOcrNonce)return;
+  if(!editor||!displayedId||displayedId!==analyzedId||pendingOcrNonce||pendingTranscriptNonce)return;
   if(mode!=='save'||!ocrDirty())return;
   try{
     const input=window.parent.document.querySelector('.st-key-transcript_signal input');
@@ -7656,9 +7847,16 @@ document.addEventListener('click',event=>{
   if(mode==='save')sendOcr(mode);
 });
 function warnUnsavedTranscript(event){
-  if(transcriptDirty()||pendingTranscriptNonce||ocrDirty()||pendingOcrNonce){event.preventDefault();event.returnValue='';}
+  // Une correction du dictionnaire n'est pas un brouillon de transcription.
+  // Le serveur finit l'écriture même si le composant est rafraîchi.
+  const textPending=!!pendingTranscriptNonce&&pendingTranscriptMode!=='identity';
+  if(transcriptDirty()||textPending||ocrDirty()||pendingOcrNonce){event.preventDefault();event.returnValue='';}
 }
-window.addEventListener('beforeunload',warnUnsavedTranscript);
+// Ne pas bloquer le remplacement interne de l'iframe lors d'un rerender.
+try{
+  if(window.parent!==window)window.parent.addEventListener('beforeunload',warnUnsavedTranscript);
+  else window.addEventListener('beforeunload',warnUnsavedTranscript);
+}catch(_){window.addEventListener('beforeunload',warnUnsavedTranscript);}
 // Prévisualisation immédiate au collage, même avant que Streamlit ne
 // transmette la nouvelle valeur du champ (qui arrive normalement au blur).
 // Aucun accès réseau Python : seul le lecteur intégré est chargé.
@@ -7765,7 +7963,6 @@ try{
     if(ocrDirty()||pendingOcrNonce){selectTab(document.getElementById('tab-ocr'));updateOcrControls('Sauvegardez vos modifications avant de continuer.');}
     else {selectTab(document.getElementById('tab-transcript'));updateTranscriptControls('Sauvegardez vos modifications avant de continuer.');}
   };
-  window.parent.addEventListener('beforeunload',warnUnsavedTranscript);
   owner.addEventListener('click',protectDraft,true);
   owner.addEventListener('input',handleInput,true);
   owner.addEventListener('change',handleInput,true);
@@ -7941,6 +8138,10 @@ document.addEventListener('submit',event=>{
   }catch(_){note.textContent='Enregistrement indisponible. Réessayez.';}
 });
 let appliedRevision='';
+window.eclaireurIdentityUpdate=function(payload,nonce){
+  if(pendingTranscriptMode!=='identity'||pendingTranscriptNonce!==nonce)return true;
+  return window.eclaireurUpdate(payload);
+};
 window.eclaireurUpdate=function(payload){
   if(!payload||typeof payload.html!=='string')return false;
   if(payload.revision===appliedRevision)return true;
@@ -8004,8 +8205,13 @@ window.eclaireurUpdate=function(payload){
   });
   if(keepDraft){
     const area=document.getElementById('transcript-editable'),nextArea=incoming.getElementById('transcript-editable');
-    if(area&&nextArea&&(area.dataset.identityPattern!==nextArea.dataset.identityPattern||area.dataset.identityExclusions!==nextArea.dataset.identityExclusions)){
-      area.dataset.identityPattern=nextArea.dataset.identityPattern||'';
+    let incomingPattern=nextArea?.dataset.identityPattern||'';
+    if(identityAck&&!identityError&&newerDraft&&pendingIdentityKind!=='exclusion'&&pendingIdentityName){
+      const literal=identityLiteral(pendingIdentityName);
+      incomingPattern=(pendingIdentityName.includes(' ')?[literal,incomingPattern]:[incomingPattern,literal]).filter(Boolean).join('|');
+    }
+    if(area&&nextArea&&(area.dataset.identityPattern!==incomingPattern||area.dataset.identityExclusions!==nextArea.dataset.identityExclusions)){
+      area.dataset.identityPattern=incomingPattern;
       area.dataset.identityExclusions=nextArea.dataset.identityExclusions||'[]';
       if(focused)area.dataset.identityRefresh='1';
       else {rebuildEditableTranscript(oldEditor.value);if(transcriptFindOpen())renderTranscriptFind(false);}
@@ -8055,9 +8261,9 @@ window.eclaireurUpdate=function(payload){
   const list=document.getElementById('identity-list');if(list)list.scrollTop=identityListTop;
   if(identityAck){
     const pane=document.getElementById('transcript-reading');if(pane)pane.scrollTop=readingTop;
-    updateIdentityControls(identityError||('« '+pendingIdentityName+' » : dictionnaire enregistré.'));
-    pendingIdentityName='';
-  }else if(!sameVideo)pendingIdentityName='';
+    updateIdentityControls(identityError||('« '+pendingIdentityName+' » : enregistré dans Excel. GitHub en arrière-plan.'));
+    pendingIdentityName='';pendingIdentityKind='';pendingIdentityBefore=null;
+  }else if(!sameVideo){pendingIdentityName='';pendingIdentityKind='';pendingIdentityBefore=null;}
   updateOcrControls(ocrAcknowledged&&!newerOcrDraft?'Transcription OCR sauvegardée · Personnes actualisées.':'');
   appliedRevision=payload.revision;
   fitDashboard();fitVideo();
@@ -8252,34 +8458,128 @@ def corrected_dictionary_rows(rows,kind,name):
     return tuple(rows)
 
 
+def patch_dictionary_xml(raw,rows):
+    """Ne toucher qu'aux cellules A:F ; en-têtes, commentaires, validations et H conservés."""
+    from xml.dom import minidom,Node
+    doc=minidom.parseString(raw)
+    root=doc.documentElement
+    ns=root.namespaceURI
+    prefix=root.prefix
+    def element(tag):
+        return doc.createElementNS(ns,(prefix+":" if prefix else "")+tag)
+    def children(node,tag):
+        return [c for c in node.childNodes if c.nodeType==Node.ELEMENT_NODE and c.localName==tag]
+    sheet=children(root,"sheetData")[0]
+    by_row={int(row.getAttribute("r")):row for row in children(sheet,"row")}
+    styles={}
+    for index,row in sorted(by_row.items()):
+        if index<=1:continue
+        for cell in children(row,"c"):
+            col=re.sub(r"\d+$","",cell.getAttribute("r"))
+            if col in {"A","B","C","D","E","F"} and cell.hasAttribute("s"):styles.setdefault(col,cell.getAttribute("s"))
+    for index,values in enumerate(rows,2):
+        row=by_row.get(index)
+        if row is None:
+            row=element("row");row.setAttribute("r",str(index));by_row[index]=row
+            sheet.appendChild(row)
+        old={re.sub(r"\d+$","",c.getAttribute("r")):c for c in children(row,"c")}
+        if row.hasAttribute("spans"):row.removeAttribute("spans")
+        for col,value in zip("ABCDEF",values):
+            cell=old.get(col)
+            if cell is None:
+                cell=element("c");cell.setAttribute("r",col+str(index))
+                if col in styles:cell.setAttribute("s",styles[col])
+                row.appendChild(cell)
+            # Une chaîne explicite, jamais une formule Excel.
+            cell.setAttribute("t","inlineStr")
+            for child in list(cell.childNodes):cell.removeChild(child)
+            if value:
+                inline=element("is");text=element("t")
+                text.setAttributeNS("http://www.w3.org/XML/1998/namespace","xml:space","preserve")
+                text.appendChild(doc.createTextNode(str(value)));inline.appendChild(text);cell.appendChild(inline)
+    last=len(rows)+1
+    for index,row in list(by_row.items()):
+        if index>last:
+            for cell in children(row,"c"):
+                if re.sub(r"\d+$","",cell.getAttribute("r")) in {"A","B","C","D","E","F"}:row.removeChild(cell)
+            if not children(row,"c"):
+                sheet.removeChild(row);del by_row[index]
+                continue
+        # OOXML exige l'ordre numérique des colonnes et des lignes.
+        def col_number(cell):
+            value=0
+            for char in re.sub(r"\d+$","",cell.getAttribute("r")):value=value*26+ord(char)-64
+            return value
+        for cell in sorted(children(row,"c"),key=col_number):row.appendChild(cell)
+    for index,row in sorted(by_row.items()):sheet.appendChild(row)
+    max_row=max(by_row,default=1)
+    dims=children(root,"dimension")
+    if dims:
+        end_col=re.sub(r"\d+$","",dims[0].getAttribute("ref").split(":")[-1]) or "H"
+        dims[0].setAttribute("ref","A1:"+end_col+str(max_row))
+    filters=children(root,"autoFilter")
+    if filters:filters[0].setAttribute("ref",f"A1:F{max(last,1)}")
+    return doc.toxml(encoding="UTF-8")
+
+
+def persist_dictionary_only(path,rows,expected_stamp):
+    """Copie ZIP atomique : une seule feuille est modifiée, aucune vidéo recalculée."""
+    from zipfile import ZipFile
+    path=Path(path)
+    fd,tmp=tempfile.mkstemp(prefix=".eclaireur_dictionary_",suffix=".xlsx",dir=str(path.parent))
+    os.close(fd)
+    try:
+        with ZipFile(path,"r") as source,ZipFile(tmp,"w",allowZip64=True) as target:
+            member=excel_sheet_member(source,DICTIONARY_SHEET)
+            target.comment=source.comment
+            original={info.filename:(info.CRC,info.file_size) for info in source.infolist()}
+            if len(original)!=len(source.infolist()):raise ValueError("Classeur comportant des entrées ZIP dupliquées.")
+            for info in source.infolist():
+                new_info=copy.copy(info)
+                if info.filename==member:
+                    target.writestr(new_info,patch_dictionary_xml(source.read(info),rows))
+                else:
+                    # Copie par blocs (mémoire bornée) ; compression rapide si disponible.
+                    if hasattr(new_info,"compress_level"):new_info.compress_level=1
+                    elif hasattr(new_info,"_compresslevel"):new_info._compresslevel=1
+                    with source.open(info) as inp,target.open(new_info,"w",force_zip64=info.file_size>=2**31) as out:
+                        shutil.copyfileobj(inp,out,1024*1024)
+        with ZipFile(tmp,"r") as check:
+            other={info.filename:(info.CRC,info.file_size) for info in check.infolist()}
+            if set(other)!=set(original) or any(other[k]!=v for k,v in original.items() if k!=member):
+                raise ValueError("Une autre feuille a changé ; sauvegarde annulée.")
+        if read_dictionary_rows(tmp)!=tuple(rows):
+            raise ValueError("Contrôle du dictionnaire après sauvegarde en échec.")
+        if workbook_file_stamp(path)!=expected_stamp:
+            raise ValueError("Le classeur a changé. Réessayez.")
+        os.replace(tmp,path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
 def identity_edit_worker(vid,existing,status,nonce,kind,name):
-    """Une seule écriture atomique du classeur, sans altérer la transcription."""
+    """Persister le dictionnaire rapidement, sans NER, sans export complet, sans réseau."""
     record=copy.deepcopy(existing)
-    with LIBRARY_EXPORT_LOCK:
-        original=read_dictionary_rows(LIBRARY_XLSX)
-        professions=read_professions(LIBRARY_XLSX)
-        stamp=workbook_file_stamp(LIBRARY_XLSX)
-        try:
+    record["transcript_edit_nonce"]=nonce
+    record["transcript_edit_action"]="identity"
+    record.pop("transcript_identity_error",None)
+    try:
+        with LIBRARY_EXPORT_LOCK:
+            stamp=workbook_file_stamp(LIBRARY_XLSX)
+            original=read_dictionary_rows(LIBRARY_XLSX)
+            professions=read_professions(LIBRARY_XLSX)
             rows=corrected_dictionary_rows(original,kind,name)
+            with status["lock"]:status["text"]="Enregistrement local du dictionnaire…"
+            if rows!=original:persist_dictionary_only(LIBRARY_XLSX,rows,stamp)
             apply_dictionary_rows(rows,professions)
-            with status["lock"]:status["text"]="Actualisation des personnes mentionnées…"
-            # Conserver les personnes saisies à la main ; les exclusions les filtrent
-            # aussi et les nouveaux noms explicites complètent la liste.
-            for field in ("people_signature","verified_person_details","verified_people","verification_signature","verification_note"):
-                record.pop(field,None)
-            ensure_people(record)
-            record["ocr_people"]=recover_screen_people(record)
-            record["transcript_edit_nonce"]=nonce
-            record["transcript_edit_action"]="identity"
-            record.pop("transcript_identity_error",None)
-            if workbook_file_stamp(LIBRARY_XLSX)!=stamp:raise ValueError("Le classeur a changé. Réessayez.")
-            save_record(record,dictionary_rows=rows)
-            with status["lock"]:status["saved"]=True
-        except Exception as exc:
-            apply_dictionary_rows(original,professions)
-            record=copy.deepcopy(existing)
-            record["transcript_edit_nonce"]=nonce
-            record["transcript_identity_error"]="Correction non enregistrée : "+("fermez Excel puis réessayez." if isinstance(exc,PermissionError) else str(exc)[:160])
+        # Information confirmée seulement après la relecture et le remplacement atomique.
+        with status["lock"]:status["saved"]=True
+    except Exception as exc:
+        record["transcript_identity_error"]="Correction non enregistrée : "+("fermez Excel puis réessayez." if isinstance(exc,PermissionError) else str(exc)[:160])
+        return record
+    if rows!=original:
+        try:schedule_excel_backup()
+        except Exception as exc:GH_STATE["error"]=f"Excel enregistré, GitHub non lancé ({type(exc).__name__})."
     return record
 
 
@@ -8346,8 +8646,63 @@ def ocr_edit_worker(vid,existing,status,text,nonce,mode="ocr_save"):
     return record
 
 
+def submit_identity_edit():
+    try:
+        payload=json.loads(st.session_state.get("identity_signal",""))
+        st.session_state["identity_signal"]=""
+        existing=st.session_state.get("current")
+        vid=video_id(st.session_state.get("video_url",""))
+        nonce=payload.get("nonce");kind=payload.get("kind");name=payload.get("name")
+        if payload.get("id")!=vid or not existing or existing.get("id")!=vid or not isinstance(nonce,str) or not nonce.isdigit():
+            raise ValueError("Vidéo non analysée ou demande invalide.")
+        if st.session_state.get("analysis_job") or st.session_state.get("identity_job"):
+            raise ValueError("Une tâche est déjà en cours. Réessayez.")
+        if kind not in {"prenom","identite","exclusion"} or not isinstance(name,str) or not 1<=len(name)<=85:
+            raise ValueError("Nom invalide.")
+        status={"lock":threading.Lock(),"text":"Enregistrement local du dictionnaire…"}
+        future=analysis_pool().submit(identity_edit_worker,vid,existing,status,nonce,kind,name)
+        st.session_state["identity_job"]={"id":vid,"status":status,"future":future}
+        st.session_state.pop("identity_bridge",None)
+    except (ValueError,TypeError,AttributeError,UnicodeError) as exc:
+        # Accuser réception même en cas de refus pour ne pas laisser le panneau bloqué.
+        if isinstance(locals().get("nonce"),str) and isinstance(locals().get("existing"),dict):
+            record=copy.deepcopy(existing)
+            record["transcript_edit_nonce"]=nonce
+            record["transcript_edit_action"]="identity"
+            record["transcript_identity_error"]=str(exc)
+            st.session_state.current=record
+            st.session_state["identity_bridge"]={"html":result_bridge_html(record,display_people(record),preview=False,identity_nonce=record["transcript_edit_nonce"]),"until":time.monotonic()+6}
+
+
+@st.fragment(run_every=0.75)
+def identity_signal_panel():
+    # Le widget et son accusé de réception résident dans un fragment indépendant.
+    # L'iframe contenant le lecteur, la transcription et le texte reste disponible.
+    st.text_input("Correction du dictionnaire",key="identity_signal",
+                  on_change=submit_identity_edit,label_visibility="collapsed",
+                  disabled=bool(st.session_state.get("analysis_job") or st.session_state.get("identity_job")))
+    job=st.session_state.get("identity_job")
+    if job is not None and job["future"].done():
+        st.session_state.pop("identity_job",None)
+        record=job["future"].result()
+        current=st.session_state.get("current")
+        if current and current.get("id")==record["id"]:
+            st.session_state.current=record
+            st.session_state.revision+=1
+            st.session_state["identity_bridge"]={"html":result_bridge_html(record,display_people(record),preview=False,identity_nonce=record["transcript_edit_nonce"]),"until":time.monotonic()+6}
+        # Le widget vient d'être rendu désactivé : le prochain tick le réactive.
+    response=st.session_state.get("identity_bridge")
+    if response and time.monotonic()>response["until"]:
+        st.session_state.pop("identity_bridge",None)
+        response=None
+    current=st.session_state.get("current") or {}
+    if response and not job and current.get("transcript_edit_action")=="identity" and current.get("id")==video_id(st.session_state.get("video_url","")):
+        import streamlit.components.v1 as components
+        components.html(response["html"],height=0,scrolling=False)
+
+
 def submit_transcript_edit():
-    if st.session_state.get("analysis_job"):return
+    if st.session_state.get("analysis_job") or st.session_state.get("identity_job"):return
     try:
         payload=json.loads(st.session_state.get("transcript_signal",""))
         st.session_state["transcript_signal"]=""
@@ -8365,6 +8720,9 @@ def submit_transcript_edit():
     status={"lock":threading.Lock(),"text":"Sauvegarde de la transcription OCR…" if mode=="ocr_save" else "Sauvegarde de la transcription…" if mode in ("save","punctuate") else "Régénération des personnes mentionnées…"}
     if mode=="identity":
         future=analysis_pool().submit(identity_edit_worker,vid,existing,status,nonce,payload["kind"],payload["name"])
+        st.session_state["identity_job"]={"id":vid,"status":status,"future":future}
+        st.session_state.pop("identity_bridge",None)
+        return
     else:
         worker=ocr_edit_worker if mode.startswith("ocr_") else transcript_edit_worker
         future=analysis_pool().submit(worker,vid,existing,status,text,nonce,mode)
@@ -8455,17 +8813,22 @@ def update_analysis_job():
     return True
 
 
-def result_bridge_html(record,entries,preview):
+def result_bridge_html(record,entries,preview,identity_nonce=None):
     markup=compact_dashboard_html(record,entries,preview=preview)
     encoded=base64.b64encode(markup.encode("utf-8")).decode("ascii")
     revision=hashlib.sha256(markup.encode("utf-8")).hexdigest()
     return f"""<!doctype html><html><body><script>
     const payload={{revision:{json.dumps(revision)},html:new TextDecoder().decode(Uint8Array.from(atob({json.dumps(encoded)}),c=>c.charCodeAt(0)))}};
+    const identityNonce={json.dumps(identity_nonce)};
     function deliver(){{
       try{{
         const shell=window.parent.document.querySelector('.st-key-dashboard_full iframe');
-        if(shell&&shell.contentWindow&&typeof shell.contentWindow.eclaireurUpdate==='function')
-          return shell.contentWindow.eclaireurUpdate(payload);
+        if(shell&&shell.contentWindow){{
+          if(identityNonce!==null&&typeof shell.contentWindow.eclaireurIdentityUpdate==='function')
+            return shell.contentWindow.eclaireurIdentityUpdate(payload,identityNonce);
+          if(identityNonce===null&&typeof shell.contentWindow.eclaireurUpdate==='function')
+            return shell.contentWindow.eclaireurUpdate(payload);
+        }}
       }}catch(_){{}}
       return false;
     }}
@@ -9062,7 +9425,7 @@ def analysis_result_panel():
     active=bool(record and record["id"]==preview_id)
     if active:
         if (not st.session_state.get("restored_snapshot") and record.get("related") and record.get("related_dates_version")!=1 and
-            not st.session_state.get("analysis_job")):
+            not st.session_state.get("analysis_job") and not st.session_state.get("identity_job")):
             start_saved_date_update(record)
         if "topic_keywords" not in record and record.get("manual_keywords") is None:ensure_keywords(record)
         fixed=confirmed_caption(record)
@@ -9102,7 +9465,7 @@ def cancel_discovery_wait():
 
 def submit_analysis():
     """Callback exécuté avant le rendu du bouton : il est grisé dès le clic."""
-    if st.session_state.get("analysis_job"):
+    if st.session_state.get("analysis_job") or st.session_state.get("identity_job"):
         return
     cancel_discovery_wait()
     try:
@@ -9201,7 +9564,7 @@ def manual_ocr_worker(vid, existing, status, sec):
 
 
 def submit_manual_ocr(from_player=False):
-    if st.session_state.get("analysis_job"):return
+    if st.session_state.get("analysis_job") or st.session_state.get("identity_job"):return
     try:
         vid=video_id(st.session_state.get("video_url",""))
         raw=st.session_state.get("manual_ocr_time", "").strip()
@@ -9223,7 +9586,7 @@ def submit_manual_ocr(from_player=False):
 
 
 def submit_video_ocr(full=False):
-    if st.session_state.get("analysis_job"): return
+    if st.session_state.get("analysis_job") or st.session_state.get("identity_job"): return
     cancel_discovery_wait()
     try: vid = video_id(st.session_state.get("video_url", ""))
     except (ValueError, UnicodeError):
@@ -9369,7 +9732,7 @@ def library_card_caption(record):
     # Le texte OCR n'est pas nécessaire : ses personnes ont déjà été importées
     # au moment de la sauvegarde et du rafraîchissement du classeur.
     fields={key:record[key] for key in ("id","manual_people","manual_people_exact","verified_person_details",
-        "person_details","people","ocr_people") if key in record and record[key] is not None}
+        "person_details","people","ocr_people","transcript") if key in record and record[key] is not None}
     try:
         count=library_saved_people_count(fields,DICTIONARY_REVISION)
         people_label=f"{count} nom(s)"
@@ -9979,8 +10342,8 @@ def main():
     except Exception as exc:
         st.error(f"Bibliothèque Excel indisponible. Fermez Excel et vérifiez le dossier du script. {exc}")
         return
-    if not GH_STATE.get("error") and GH_STATE.get("verified")!=git_excel_id(LIBRARY_XLSX.read_bytes()):
-        sync_excel_backup()
+    if not GH_STATE.get("error") and not GH_STATE.get("backup_running") and GH_STATE.get("verified")!=git_excel_id(LIBRARY_XLSX.read_bytes()):
+        schedule_excel_backup()
     pending_save=st.session_state.get("excel_pending")
     if pending_save:
         github_indicator()
@@ -10035,10 +10398,11 @@ def main():
     with right:
         st.button("Analyser", use_container_width=True, type="primary",
                   disabled=bool(st.session_state.get("analysis_job")), on_click=submit_analysis)
-    st.markdown("<style>.st-key-metadata_signal,.st-key-ocr_signal,.st-key-transcript_signal{position:absolute!important;width:1px!important;height:1px!important;overflow:hidden!important;opacity:0;pointer-events:none}</style>",unsafe_allow_html=True)
+    st.markdown("<style>.st-key-metadata_signal,.st-key-ocr_signal,.st-key-transcript_signal,.st-key-identity_signal{position:absolute!important;width:1px!important;height:1px!important;overflow:hidden!important;opacity:0;pointer-events:none}</style>",unsafe_allow_html=True)
     st.text_input("Signal du lecteur",key="ocr_signal",on_change=submit_manual_ocr,args=(True,),disabled=bool(st.session_state.get("analysis_job")),label_visibility="collapsed")
     st.text_input("Dates de la fiche",key="metadata_signal",on_change=submit_metadata,disabled=bool(st.session_state.get("analysis_job")),label_visibility="collapsed")
-    st.text_input("Signal de transcription",key="transcript_signal",on_change=submit_transcript_edit,disabled=bool(st.session_state.get("analysis_job")),label_visibility="collapsed")
+    st.text_input("Signal de transcription",key="transcript_signal",on_change=submit_transcript_edit,disabled=bool(st.session_state.get("analysis_job") or st.session_state.get("identity_job")),label_visibility="collapsed")
+    identity_signal_panel()
     try:
         preview_id=video_id(link)
     except (ValueError,UnicodeError):
