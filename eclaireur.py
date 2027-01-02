@@ -2020,6 +2020,27 @@ DICTIONARY_SHORT_ALIASES={key for key in DICTIONARY_ALIAS_MAP if key in FIRST_NA
 DICTIONARY_ALL_TIMES=set(DEFAULT_ALL_TIMES)
 DICTIONARY_REVISION="initial"
 DICTIONARY_EXCLUSIONS=()
+EGYPTIAN_DICTIONARY_ROWS=(
+    ("Identité","Ramsès","Ramses","","Oui",""),
+    ("Identité","Ramsès II","Ramses II; Ramsès 2; Ramses 2","","Oui",""),
+    ("Identité","Séthi Ier","Sethi Ier; Séthi I; Sethi I; Séthi 1er; Sethi 1er; Séthi premier; Sethi premier","","Oui",""),
+    ("Exclusion","Musique","","","",""),
+)
+
+def add_egyptian_dictionary_defaults(rows):
+    # Respecter les identités, alias et exclusions déjà personnalisés.
+    rows=list(rows)
+    for row in EGYPTIAN_DICTIONARY_ROWS:
+        config=parse_dictionary_rows(rows)
+        kind,name,aliases,*_=row
+        key=normalized(name)
+        if kind=="Exclusion":
+            if key not in config[8]:rows.append(row)
+        elif key not in config[5] and key not in config[8]:
+            aliases="; ".join(a.strip() for a in aliases.split(";") if normalized(a.strip()) not in config[5])
+            rows.append((kind,name,aliases,"","Oui",""))
+    return tuple(rows)
+
 
 def initial_dictionary_rows():
     rows=[("Identité",name,"; ".join(DEFAULT_IDENTITY_ALIASES.get(name,())),"",
@@ -2027,7 +2048,7 @@ def initial_dictionary_rows():
           for pattern,name in DEFAULT_SPOKEN_IDENTITIES]
     rows.extend(("Prénom",name,"","Oui" if normalized(name) in DEFAULT_STANDALONE_NAMES else "Non","","")
                 for name in sorted(DEFAULT_FIRST_NAMES,key=lambda x:(normalized(x),x)))
-    return tuple(rows)
+    return add_egyptian_dictionary_defaults(rows)
 
 
 def dictionary_literal_pattern(value):
@@ -2265,7 +2286,8 @@ def apply_dictionary_rows(rows,professions=None):
 def refresh_dictionary():
     path=globals().get("LIBRARY_XLSX")
     if path is not None:
-        apply_dictionary_rows(read_dictionary_rows(path),read_professions(path))
+        with LIBRARY_EXPORT_LOCK:
+            apply_dictionary_rows(read_dictionary_rows(path),read_professions(path))
 
 
 def write_dictionary_sheet(wb,rows):
@@ -2295,7 +2317,7 @@ def write_dictionary_sheet(wb,rows):
             cell.data_type="s"
             cell.alignment=Alignment(vertical="top",wrap_text=True)
     ws.auto_filter.ref=f"A1:F{ws.max_row}"
-    ws["H1"]="V55-Lupescu-Carol";ws["H2"]="V56-Hitler-Goebbels";ws["H3"]="V58-Exclusions";ws.column_dimensions["H"].hidden=True
+    ws["H1"]="V55-Lupescu-Carol";ws["H2"]="V56-Hitler-Goebbels";ws["H3"]="V58-Exclusions";ws["H4"]="V63-Identites-transcription";ws.column_dimensions["H"].hidden=True
     for col,formula in (("A",'"Prénom,Identité,Exclusion"'),("D",'"Oui,Non"'),("E",'"Oui,Non"')):
         dv=DataValidation(type="list",formula1=formula,allow_blank=True)
         dv.showErrorMessage=True;dv.error="Choisissez une valeur de la liste."
@@ -2384,6 +2406,19 @@ def update_dictionary_v58(ws):
     return True
 
 
+def update_dictionary_v63(ws):
+    if ws["H4"].value=="V63-Identites-transcription":return False
+    rows=dictionary_rows_from_sheet(ws)
+    updated=add_egyptian_dictionary_defaults(rows)
+    for row in updated[len(rows):]:
+        ws.append(row)
+        for cell in ws[ws.max_row]:cell.data_type="s"
+    ws["H4"]="V63-Identites-transcription"
+    ws.column_dimensions["H"].hidden=True
+    ws.auto_filter.ref=f"A1:F{ws.max_row}"
+    return True
+
+
 def ensure_dictionary_sheet():
     """Migration additive : les fiches et les autres feuilles restent intactes."""
     from openpyxl import load_workbook
@@ -2406,7 +2441,8 @@ def ensure_dictionary_sheet():
                 changed_v55=update_dictionary_v55(wb[DICTIONARY_SHEET])
                 changed_v56=update_dictionary_v56(wb[DICTIONARY_SHEET])
                 changed_v58=update_dictionary_v58(wb[DICTIONARY_SHEET])
-                if not (capitalized or added_professions or changed_v55 or changed_v56 or changed_v58):return
+                changed_v63=update_dictionary_v63(wb[DICTIONARY_SHEET])
+                if not (capitalized or added_professions or changed_v55 or changed_v56 or changed_v58 or changed_v63):return
                 rows=dictionary_rows_from_sheet(wb[DICTIONARY_SHEET])
             else:
                 rows=initial_dictionary_rows()
@@ -3169,12 +3205,12 @@ def load_library():
         return cached_library_records(str(LIBRARY_XLSX.resolve()),
                                       stat.st_mtime_ns,stat.st_ctime_ns,stat.st_size)
 
-def save_record(record):
+def save_record(record,dictionary_rows=None):
     with LIBRARY_EXPORT_LOCK:
         correct_bramly(record)
         stored={**record,"saved_at":datetime.now().isoformat(timespec="microseconds")}
         records=[item for item in load_library() if item["id"]!=stored["id"]]
-        export_library_excel([stored]+records)
+        export_library_excel([stored]+records,dictionary_override=dictionary_rows)
         record["saved_at"]=stored["saved_at"]
 
 def remove_record(vid):
@@ -3192,7 +3228,7 @@ def cleanup_already_done(path):
                 CLEANUP_TAG.encode() in book.read("docProps/core.xml"))
 
 
-def export_library_excel(records, destination=None):
+def export_library_excel(records, destination=None, dictionary_override=None):
     """Classeur autonome. Les feuilles visibles sont régénérées depuis les fiches complètes."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -3200,7 +3236,8 @@ def export_library_excel(records, destination=None):
     from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
     destination=Path(destination or LIBRARY_XLSX)
     original_stamp=workbook_file_stamp(destination)
-    dictionary_rows=read_dictionary_rows(destination)
+    dictionary_rows=read_dictionary_rows(destination) if dictionary_override is None else tuple(dictionary_override)
+    parse_dictionary_rows(dictionary_rows)
     professions=read_professions(destination)
     wb=Workbook()
     if cleanup_already_done(destination):
@@ -5321,6 +5358,59 @@ def correct_bramly(record):
     return changed
 
 
+def explicit_dictionary_mentions(record):
+    """Mentions littérales contrôlées par le dictionnaire, sans déduire d'identité."""
+    variants={}
+    for name in sorted(DICTIONARY_ALL_TIMES):
+        for variant in (name,*DICTIONARY_ALIASES.get(name,())):
+            if mask_dictionary_exclusions(variant)==variant:
+                variants.setdefault(normalized(variant),name)
+    for name in FIRST_NAMES:
+        key=normalized(name)
+        if key in STANDALONE_FIRST_NAMES and key not in variants and mask_dictionary_exclusions(name)==name:
+            variants[key]=DICTIONARY_ALIAS_MAP.get(key,name)
+    if not variants:return []
+    pattern=re.compile(r"(?<!\w)(?:"+"|".join(dictionary_literal_pattern(v) for v in sorted(variants,key=lambda v:(-len(v),v)))+r")(?!\w)")
+    found={}
+    for segment in transcript_segments(record.get("transcript","")):
+        body=segment["text"]
+        cleaned=mask_dictionary_exclusions(re.sub(r"\[[^\]\n]*\]",lambda m:" "*len(m[0]),body))
+        # Garder aussi la graphie réellement prononcée (accents, traits d’union).
+        normalized_body=[];offsets=[]
+        for i,char in enumerate(cleaned):
+            for unit in normalized(char):normalized_body.append(unit);offsets.append(i)
+        for hit in pattern.finditer("".join(normalized_body)):
+            key=normalized(re.sub(r"[\s\-‐‑–—]+"," ",hit.group()))
+            canonical=variants.get(hit.group()) or variants.get(key)
+            if canonical is None:
+                canonical=next((v for k,v in variants.items() if re.fullmatch(dictionary_literal_pattern(k),hit.group())),None)
+            if not canonical or contextual_nonperson(canonical,body):continue
+            item=found.setdefault(canonical,{"name":canonical,"role":"","context":body,"times":[],"mentions":[],"aliases":[],"dictionary_mentions":[],"explicit":True})
+            start,end=offsets[hit.start()],offsets[hit.end()-1]+1
+            while end<len(body) and unicodedata.combining(body[end]):end+=1
+            surface=body[start:end]
+            if surface not in item["dictionary_mentions"]:item["dictionary_mentions"].append(surface)
+            if segment["time"] is not None:item["times"].append(segment["time"]);item["mentions"].append(segment["time"])
+    for item in found.values():
+        for field in ("times","mentions"):item[field]=sorted(set(item[field]))
+    return list(found.values())
+
+
+def apply_explicit_dictionary_people(record,entries):
+    """Compléter les fiches existantes, même sans réanalyse externe."""
+    result=[dict(p) for p in entries if mask_dictionary_exclusions(p["name"])==p["name"]]
+    for person in explicit_dictionary_mentions(record):
+        key=name_identity_key(person["name"])
+        match=next((p for p in result if name_identity_key(p["name"])==key),None)
+        if match:
+            for field in ("times","mentions"):
+                match[field]=sorted(set((match.get(field) or [])+person[field]))
+            match["dictionary_mentions"]=list(dict.fromkeys((match.get("dictionary_mentions") or [])+person["dictionary_mentions"]))
+        else:
+            result.append(person)
+    return sorted(result,key=lambda p:min(person_times(p) or [10**9]))
+
+
 def display_people(record):
     if record.get("manual_people") is not None and record.get("manual_people_exact"):
         manual=[dict(p) for p in record["manual_people"] if isinstance(p,dict) and str(p.get("name") or "").strip()]
@@ -5331,7 +5421,7 @@ def display_people(record):
                 for field in ("source_screen","screen_times","screen_role","screen_details","screen_text"):
                     if field in match:person[field]=match[field]
                 person["times"]=sorted(set((person.get("times") or [])+match.get("screen_times",[])))
-        return manual
+        return apply_explicit_dictionary_people(record,manual)
     if record.get("manual_people") is not None:
         entries=record["manual_people"]
     else:
@@ -5351,7 +5441,7 @@ def display_people(record):
         times=sorted({int(t) for field in ("times","mentions","screen_times")
                       for t in (p.get(field) or []) if isinstance(t,(int,float)) and t>=0})
         visible.append({**p,"times":times})
-    return visible[:100]
+    return apply_explicit_dictionary_people(record,visible)
 
 
 def display_keywords(record):
@@ -6040,12 +6130,14 @@ def transcript_identity_pattern(entries):
     names=set()
     for person in entries:
         variants=[person.get("name",""),person.get("original_name","")]
-        variants.extend(DICTIONARY_ALIASES.get(person.get("name"),()))
+        canonical=DICTIONARY_ALIAS_MAP.get(normalized(person.get("name","")),person.get("name",""))
+        variants.extend(DICTIONARY_ALIASES.get(canonical,()))
+        variants.extend(person.get("dictionary_mentions") or [])
         if not person.get("possible_aliases"):
             variants.extend(person.get("aliases") or [])
         for name in variants:
             name=str(name or "").strip()
-            if name and not blocked_name_fragment(name) and any(c.isalpha() for c in name):
+            if name and not blocked_name_fragment(name) and mask_dictionary_exclusions(name)==name and any(c.isalpha() for c in name):
                 names.add(name)
     patterns=[]
     # Priorité aux identités longues : « Louis Comfort Tiffany » avant « Louis ».
@@ -6068,7 +6160,10 @@ def transcript_identity_pattern(entries):
 def transcript_identity_markup(value,matcher):
     if matcher is None:return safe(value)
     out=[];pos=0
+    # Les annotations de sous-titres ne sont jamais des personnes.
+    masked=mask_dictionary_exclusions(re.sub(r"\[[^\]\n]*\]",lambda m:" "*len(m[0]),value))
     for hit in matcher.finditer(value):
+        if masked[hit.start():hit.end()]!=hit.group():continue
         out.append(safe(value[pos:hit.start()]))
         out.append('<strong class="transcript-identity">'+safe(hit.group())+'</strong>')
         pos=hit.end()
@@ -6312,13 +6407,26 @@ def compact_dashboard_html(record: dict, entries: list[dict], preview=False) -> 
         summary=f"Corrections des noms · {len(corrections)}" if corrections else "Transcription originale"
         correction_info=(f'<details class="related-note"><summary>{safe(summary)}</summary>'
                          f'<ul>{details}</ul><a href="data:text/plain;charset=utf-8;base64,{raw_encoded}" download="transcription_originale_{safe(vid)}.txt">Télécharger la transcription originale (.txt)</a></details>')
-    transcript_html=(toolbar+find_panel+f'<div id="transcript-reading" class="transcript-body">{correction_info}'
+    identity_panel="" if preview else (
+        '<aside id="transcript-identities" class="identity-panel" aria-label="Gestion des personnes">'
+        '<h3>Personnes dans la transcription</h3>'
+        '<form id="identity-form">'
+        '<label for="identity-name">Prénom ou identité</label>'
+        '<input id="identity-name" required maxlength="85" placeholder="Ex. Ramsès II" autocomplete="off">'
+        '<div class="identity-actions"><select id="identity-kind" aria-label="Type de personne"><option value="prenom">Prénom</option><option value="identite" selected>Identité</option></select>'
+        '<button type="submit" class="transcript-btn transcript-primary">Ajouter</button></div>'
+        '<button type="button" class="transcript-btn" id="identity-exclude">Exclure ce texte du dictionnaire</button>'
+        '</form><p class="identity-note">Les corrections sont enregistrées dans le dictionnaire Excel et s’appliquent à toutes les vidéos.</p>'
+        '<div class="identity-list-head"><span id="identity-count">Mentions en gras</span><input id="identity-filter" placeholder="Filtrer les noms…" aria-label="Filtrer les personnes"></div>'
+        '<div id="identity-list" class="identity-list" aria-live="polite"></div>'
+        '<p class="identity-note" id="identity-status" role="status">Cliquez sur un nom pour le retrouver ou sur × pour l’exclure.</p></aside>')
+    transcript_html=(toolbar+find_panel+f'<div class="transcript-split"><div id="transcript-reading" class="transcript-body">{correction_info}' 
                      f'<pre id="transcript-editable" class="transcript" contenteditable="{ "false" if preview else "plaintext-only" }" '
                      f'role="textbox" aria-label="Transcription modifiable" aria-multiline="true" spellcheck="false" '
-                     f'data-identity-pattern="{safe(identity_pattern)}" data-placeholder="Transcription non disponible.">{timed_transcript_markup(transcript,identity_pattern)}</pre>')
-    transcript_html+='</div>'
+                     f'data-identity-pattern="{safe(identity_pattern)}" data-identity-exclusions="{safe(json.dumps(DICTIONARY_EXCLUSIONS,ensure_ascii=False))}" data-placeholder="Transcription non disponible.">{timed_transcript_markup(transcript,identity_pattern)}</pre>')
+    transcript_html+='</div>'+identity_panel+'</div>'
     transcript_html+=(f'<textarea id="transcript-editor" class="transcript-editor" aria-label="Modifier la transcription" '
-                      f'data-edit-nonce="{safe(record.get("transcript_edit_nonce",""))}" spellcheck="false" hidden>{safe(transcript)}</textarea>')
+                      f'data-edit-nonce="{safe(record.get("transcript_edit_nonce",""))}" data-identity-error="{safe(record.get("transcript_identity_error",""))}" spellcheck="false" hidden>{safe(transcript)}</textarea>')
     if punct_button:
         prepared=punctuate_transcript(transcript,record.get("language",""))
         transcript_html+=f'<textarea hidden id="punctuation-base">{safe(prepared)}</textarea>'
@@ -6445,6 +6553,23 @@ body.is-preview .seen-toggle{display:none}
 .find-close{margin-left:auto}
 #transcript-find-toggle[aria-expanded="true"]{border-color:#9daaff;color:#dce1ff}
 #transcript-editable mark.transcript-find-hit{background:#f9d66b;color:#171c25;border-radius:2px;padding:0;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+.transcript-split{display:flex;flex:1;min-height:0;gap:12px;overflow:hidden}
+.transcript-split .transcript-body{min-width:0;padding-right:6px}
+.identity-panel{display:flex;flex-direction:column;flex:0 0 39%;min-width:0;min-height:0;border-left:1px solid #39465f;padding:5px 0 0 12px;gap:9px;overflow:auto;scrollbar-width:thin}
+.identity-panel h3{margin:0;color:#e7edf5;font-size:13px;font-weight:650}
+#identity-form{display:grid;gap:6px;flex-shrink:0}
+#identity-form label,.identity-list-head{font-size:12px;color:#c3cbdf;font-weight:600}
+.identity-panel input,.identity-panel select{min-width:0;width:100%;background:#101721;color:#eef3ff;border:1px solid #39465f;border-radius:7px;padding:7px 8px;font:inherit;font-size:12px}
+.identity-actions{display:flex;gap:6px}.identity-actions select{flex:1}
+.identity-note{font-size:11px;color:#a2afc3;line-height:1.35;margin:0}
+.identity-list-head{display:grid;gap:6px}
+.identity-list{flex:1 0 90px;min-height:90px;overflow:auto;scrollbar-width:thin}
+.identity-row{display:flex;align-items:center;gap:7px;border-bottom:1px solid #293445;padding:3px 0}
+.identity-name-button{flex:1;min-width:0;text-align:left;background:none;border:0;color:#e7edf5;cursor:pointer;font:inherit;font-size:12px;font-weight:650;overflow-wrap:anywhere;padding:5px 2px}
+.identity-name-button:hover{color:#bac6ff}
+.identity-row small{color:#a2afc3;font-size:11px}
+.identity-remove{color:#ffb5ad;min-height:24px;padding:2px 7px;font-size:15px}
+@media(max-width:550px){.identity-panel{flex-basis:45%;padding-left:6px}.transcript-split{gap:6px}.identity-actions{flex-wrap:wrap}}
 .transcript-body{flex:1;min-height:0;overflow:auto;scrollbar-width:thin;overflow-anchor:none}
 .transcript-passage.is-current{background:#34456b;color:#fff;border-radius:3px;box-decoration-break:clone;-webkit-box-decoration-break:clone}
 #transcript-editable .transcript-identity{font-weight:750;color:inherit}
@@ -6894,7 +7019,7 @@ function syncTranscriptPosition(force=false){
     next.classList.add('is-current');
     activeTranscriptPassage=next;
   }
-  if((changed||force)&&document.activeElement?.id!=='transcript-editable'&&!transcriptFindOpen()){
+  if((changed||force)&&!identityPanelActive()&&document.activeElement?.id!=='transcript-editable'&&!transcriptFindOpen()){
     const rect=next.getBoundingClientRect(), viewport=reading.getBoundingClientRect();
     reading.scrollTop=Math.max(0,reading.scrollTop+rect.top-viewport.top-Math.min(64,reading.clientHeight*.15));
   }
@@ -6986,7 +7111,7 @@ function syncPeoplePosition(force=false){
 function selectTab(tab,remember=true){
   tabs.forEach(t=>{const active=t===tab;t.setAttribute('aria-selected',String(active));document.getElementById(t.dataset.panel).hidden=!active;});
   if(remember&&displayedId===analyzedId)rememberTranscriptTab(displayedId,tab.id==='tab-ocr'?'ocr':tab.id==='tab-transcript');
-  if(tab.id==='tab-transcript')syncTranscriptPosition(true);
+  if(tab.id==='tab-transcript'){syncTranscriptPosition(true);renderIdentityList();}
   if(tab.id==='tab-ocr')syncOcrPosition(true);
   if(tab.id==='tab-people')syncPeoplePosition(true);
 }
@@ -7030,6 +7155,81 @@ document.addEventListener('change',event=>{
   }
 });
 let pendingTranscriptNonce='', pendingTranscriptMode='', pendingTranscriptText='';
+let pendingIdentityName='';
+function renderIdentityList(){
+  const list=document.getElementById('identity-list'),area=document.getElementById('transcript-editable');
+  if(!list||!area)return;
+  const filter=identityKey(document.getElementById('identity-filter')?.value);
+  const items=new Map(),top=list.scrollTop;
+  for(const el of area.querySelectorAll('strong.transcript-identity')){
+    const name=el.textContent.trim(),key=identityKey(name);
+    if(!name)continue;
+    const existing=items.get(key);
+    if(existing)existing.count++;
+    else items.set(key,{name,count:1,el});
+  }
+  const count=document.getElementById('identity-count');
+  if(count)count.textContent=items.size+' forme(s) en gras';
+  list.replaceChildren();
+  for(const [key,item] of [...items].sort((a,b)=>a[1].name.localeCompare(b[1].name,'fr',{sensitivity:'base',numeric:true}))){
+    if(filter&&!key.includes(filter))continue;
+    const row=document.createElement('div');row.className='identity-row';
+    const name=document.createElement('button');name.type='button';name.className='identity-name-button';name.textContent=item.name;
+    name.addEventListener('click',()=>{
+      pauseVideoForTranscript();
+      const pane=document.getElementById('transcript-reading');
+      if(!pane)return;
+      pane.scrollTop=Math.max(0,pane.scrollTop+item.el.getBoundingClientRect().top-pane.getBoundingClientRect().top-50);
+      const selection=window.getSelection(),range=document.createRange();range.selectNodeContents(item.el);selection?.removeAllRanges();selection?.addRange(range);
+      const field=document.getElementById('identity-name');if(field)field.value=item.name;
+    });
+    const quantity=document.createElement('small');quantity.textContent=String(item.count);
+    const remove=document.createElement('button');remove.type='button';remove.className='transcript-btn identity-remove';remove.textContent='×';remove.title='Exclure '+item.name;remove.setAttribute('aria-label',remove.title);
+    remove.disabled=!!pendingTranscriptNonce||!!pendingOcrNonce;
+    remove.addEventListener('click',()=>sendIdentityCorrection('exclusion',item.name));
+    row.append(name,quantity,remove);list.append(row);
+  }
+  if(!list.children.length){const empty=document.createElement('p');empty.className='identity-note';empty.textContent=filter?'Aucun résultat.':'Aucune personne en gras.';list.append(empty);}
+  list.scrollTop=top;
+}
+function updateIdentityControls(message=''){
+  const panel=document.getElementById('transcript-identities');
+  if(!panel)return;
+  const pending=!!pendingTranscriptNonce||!!pendingOcrNonce;
+  for(const control of panel.querySelectorAll('#identity-form input,#identity-form select,#identity-form button,.identity-remove'))control.disabled=pending;
+  const status=document.getElementById('identity-status');
+  if(status&&message)status.textContent=message;
+}
+function sendIdentityCorrection(kind,name){
+  name=String(name||'').trim();
+  if(!name||name.length>85){updateIdentityControls('Saisissez un nom valide (85 caractères maximum).');return;}
+  if(!displayedId||displayedId!==analyzedId||pendingTranscriptNonce||pendingOcrNonce)return;
+  pauseVideoForTranscript();
+  const editor=document.getElementById('transcript-editor');
+  if(!editor)return;
+  try{
+    const input=window.parent.document.querySelector('.st-key-transcript_signal input');
+    if(!input||input.disabled){updateIdentityControls('Une tâche est en cours. Réessayez ensuite.');return;}
+    const nonce=String(Date.now()),setter=Object.getOwnPropertyDescriptor(window.parent.HTMLInputElement.prototype,'value').set;
+    pendingTranscriptNonce=nonce;pendingTranscriptMode='identity';pendingTranscriptText=editor.defaultValue;pendingIdentityName=name;
+    input.focus();setter.call(input,JSON.stringify({id:displayedId,text:editor.defaultValue,nonce,mode:'identity',kind,name}));
+    input.dispatchEvent(new window.parent.Event('input',{bubbles:true}));input.blur();
+    updateTranscriptControls();updateOcrControls();updateIdentityControls('Correction de « '+name+' » en cours…');
+  }catch(_){
+    pendingTranscriptNonce='';pendingTranscriptMode='';pendingTranscriptText='';pendingIdentityName='';
+    updateTranscriptControls();updateIdentityControls('Action indisponible. Réessayez.');
+  }
+}
+document.addEventListener('submit',event=>{
+  if(event.target.id!=='identity-form')return;
+  event.preventDefault();
+  sendIdentityCorrection(document.getElementById('identity-kind').value,document.getElementById('identity-name').value);
+});
+document.addEventListener('click',event=>{
+  if(event.target.id==='identity-exclude')sendIdentityCorrection('exclusion',document.getElementById('identity-name').value);
+});
+document.addEventListener('input',event=>{if(event.target.id==='identity-filter')renderIdentityList();});
+
 function transcriptDirty(){
   const editor=document.getElementById('transcript-editor');
   return !!editor&&editor.value!==editor.defaultValue;
@@ -7039,25 +7239,56 @@ function updateTranscriptControls(message=''){
   const status=document.getElementById('transcript-status');
   const dirty=transcriptDirty(),pending=!!pendingTranscriptNonce;
   const save=document.querySelector('[data-transcript-action="save"]');
-  if(save)save.disabled=pending||!dirty||!editor?.value.trim();
+  if(save)save.disabled=pending||!!pendingOcrNonce||!dirty||!editor?.value.trim();
   const punct=document.querySelector('[data-transcript-action="punctuate"]');
   if(punct){
-    punct.disabled=pending||!editor?.value.trim();
+    punct.disabled=pending||!!pendingOcrNonce||!editor?.value.trim();
     punct.title='Corriger la ponctuation, certains accords et mots manquants, et convertir les chiffres romains';
   }
+  updateIdentityControls();
   if(status){
     if(message)status.textContent=message;
-    else if(pending)status.textContent=pendingTranscriptMode==='punctuate'?'Enregistrement de la ponctuation…':pendingTranscriptMode==='save'?'Sauvegarde et actualisation des personnes…':'Régénération demandée…';
+    else if(pending)status.textContent=pendingTranscriptMode==='identity'?'Actualisation du dictionnaire…':pendingTranscriptMode==='punctuate'?'Enregistrement de la ponctuation…':pendingTranscriptMode==='save'?'Sauvegarde et actualisation des personnes…':'Régénération demandée…';
     else if(dirty)status.textContent='Modifications non sauvegardées.';
     else status.textContent='';
   }
 }
 // Recréer les passages et les identités sans interpréter le texte saisi en HTML.
+function identityPanelActive(){
+  return !!document.activeElement?.closest?.('#transcript-identities')||pendingTranscriptMode==='identity';
+}
+function identityKey(value){return String(value||'').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase().trim();}
+function identityLiteral(value){
+  return value.split(/([\s\-‐‑–—]+|['’]\s*)/u).map(part=>
+    /^[\s\-‐‑–—]+$/u.test(part)?'[\\s\\-‐‑–—]+':/^['’]\s*$/u.test(part)?"['’]\\s*":part.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('');
+}
+function identityExcludedRanges(value){
+  const ranges=[...value.matchAll(/\[[^\]\n]*\]/gu)].map(m=>[m.index,m.index+m[0].length]);
+  let exclusions=[];
+  try{exclusions=JSON.parse(document.getElementById('transcript-editable')?.dataset.identityExclusions||'[]');}catch(_){}
+  if(!exclusions.length)return ranges;
+  let normalized='', offsets=[], index=0;
+  for(const char of value){
+    const part=char.normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase();
+    normalized+=part;
+    for(let i=0;i<part.length;i++)offsets.push([index,index+char.length]);
+    index+=char.length;
+  }
+  for(const term of exclusions){
+    try{
+      const regex=new RegExp('(?<![\\p{L}\\p{N}_])'+identityLiteral(term)+'(?![\\p{L}\\p{N}_])','gu');
+      for(const m of normalized.matchAll(regex)){const last=m.index+m[0].length-1;if(offsets[m.index]&&offsets[last])ranges.push([offsets[m.index][0],offsets[last][1]]);}
+    }catch(_){}
+  }
+  return ranges;
+}
 function appendTranscriptIdentities(node,value,matcher){
   if(!matcher){node.append(document.createTextNode(value));return;}
   matcher.lastIndex=0;
   let hit,pos=0;
+  const excluded=identityExcludedRanges(value);
   while((hit=matcher.exec(value))!==null){
+    if(excluded.some(([start,end])=>hit.index<end&&hit.index+hit[0].length>start))continue;
     node.append(document.createTextNode(value.slice(pos,hit.index)));
     const strong=document.createElement('strong');
     strong.className='transcript-identity';strong.textContent=hit[0];node.append(strong);
@@ -7096,7 +7327,7 @@ function rebuildEditableTranscript(text,kind='transcript'){
   flush();area.replaceChildren(frag);
   delete area.dataset.identityRefresh;
   if(kind==='ocr'){ocrReadingNode=null;syncOcrPosition();}
-  else {transcriptReadingNode=null;syncTranscriptPosition();}
+  else {transcriptReadingNode=null;syncTranscriptPosition();renderIdentityList();}
 }
 function readEditableTranscript(){
   const area=document.getElementById('transcript-editable');
@@ -7330,6 +7561,14 @@ document.addEventListener('input',event=>{
     transcriptFindIndex=-1;renderTranscriptFind(false,false);
   }
 });
+function copyIdentitySelection(){
+  const area=document.getElementById('transcript-editable'),field=document.getElementById('identity-name'),sel=window.getSelection();
+  if(!area||!field||!sel||sel.isCollapsed||!area.contains(sel.anchorNode)||!area.contains(sel.focusNode))return;
+  const value=sel.toString().trim();
+  if(value&&value.length<=85&&!/[\n\r]/.test(value))field.value=value;
+}
+document.addEventListener('pointerup',event=>{if(event.target.closest?.('#transcript-editable'))copyIdentitySelection();});
+document.addEventListener('keyup',event=>{if(event.target.id==='transcript-editable')copyIdentitySelection();});
 // Ctrl+A (Cmd+A sur Mac) est limité au texte de la transcription.
 document.addEventListener('keydown',event=>{
   if(!(event.ctrlKey||event.metaKey)||event.altKey||event.key.toLowerCase()!=='a')return;
@@ -7371,7 +7610,7 @@ function ocrDirty(){
 function updateOcrControls(message=''){
   const status=document.getElementById('ocr-status'),dirty=ocrDirty(),pending=!!pendingOcrNonce;
   const save=document.querySelector('[data-ocr-action="save"]');
-  if(save)save.disabled=pending||!dirty;
+  if(save)save.disabled=pending||!!pendingTranscriptNonce||!dirty;
   if(status){
     if(message)status.textContent=message;
     else if(pending)status.textContent='Sauvegarde et actualisation des personnes…';
@@ -7728,6 +7967,12 @@ window.eclaireurUpdate=function(payload){
   const ocrReading=document.getElementById('ocr-reading'),ocrReadingTop=sameVideo&&ocrReading?ocrReading.scrollTop:0;
   const acknowledged=!!pendingTranscriptNonce&&nextEditor?.dataset.editNonce===pendingTranscriptNonce;
   const newerDraft=acknowledged&&oldEditor&&oldEditor.value!==pendingTranscriptText;
+  const identityAck=acknowledged&&pendingTranscriptMode==='identity';
+  const identityError=identityAck&&nextEditor?.dataset.identityError;
+  const identityListTop=sameVideo?document.getElementById('identity-list')?.scrollTop||0:0;
+  const identityFilter=sameVideo?document.getElementById('identity-filter')?.value||'':'';
+  const identityField=sameVideo?document.getElementById('identity-name')?.value||'':'';
+  const identityType=sameVideo?document.getElementById('identity-kind')?.value||'identite':'identite';
   const focused=document.activeElement?.id==='transcript-editable';
   // Garder le vrai nœud éditable pendant une mise à jour asynchrone :
   // pas de remplacement du caret, ni de perte des modifications en mémoire.
@@ -7759,8 +8004,9 @@ window.eclaireurUpdate=function(payload){
   });
   if(keepDraft){
     const area=document.getElementById('transcript-editable'),nextArea=incoming.getElementById('transcript-editable');
-    if(area&&nextArea&&area.dataset.identityPattern!==nextArea.dataset.identityPattern){
+    if(area&&nextArea&&(area.dataset.identityPattern!==nextArea.dataset.identityPattern||area.dataset.identityExclusions!==nextArea.dataset.identityExclusions)){
       area.dataset.identityPattern=nextArea.dataset.identityPattern||'';
+      area.dataset.identityExclusions=nextArea.dataset.identityExclusions||'[]';
       if(focused)area.dataset.identityRefresh='1';
       else {rebuildEditableTranscript(oldEditor.value);if(transcriptFindOpen())renderTranscriptFind(false);}
     }
@@ -7790,15 +8036,28 @@ window.eclaireurUpdate=function(payload){
   if(acknowledged||!sameVideo){
     pendingTranscriptNonce='';pendingTranscriptMode='';pendingTranscriptText='';
   }
-  if(keepDraft||acknowledged)updateTranscriptControls(acknowledged&&!newerDraft?'Transcription sauvegardée · Personnes actualisées.':'');
+  if(keepDraft||acknowledged)updateTranscriptControls(identityAck?(identityError|| (newerDraft?'Dictionnaire actualisé · Texte non sauvegardé.':'Dictionnaire et personnes actualisés.')):acknowledged&&!newerDraft?'Transcription sauvegardée · Personnes actualisées.':'');
   analyzedId=analyzed;
   document.body.dataset.analyzed=analyzedId;
   // setPreview ne touche à src que si l'identifiant de la vidéo change.
   setPreview(live);
   if(analyzed&&!sameVideo){
     selectTab(document.getElementById(wasOcrOpen(analyzed)?'tab-ocr':wasTranscriptOpen(analyzed)?'tab-transcript':'tab-people'),false);
-  }else {syncTranscriptPosition(true);syncOcrPosition(true);syncPeoplePosition(true);}
+  }else {syncTranscriptPosition(!identityAck);syncOcrPosition(true);syncPeoplePosition(true);}
   if(!acknowledged&&!keepDraft)updateTranscriptControls();
+  if(sameVideo){
+    const field=document.getElementById('identity-name'),type=document.getElementById('identity-kind'),filter=document.getElementById('identity-filter');
+    if(field)field.value=identityAck&&!identityError?'':identityField;
+    if(type)type.value=identityType;
+    if(filter)filter.value=identityFilter;
+  }
+  renderIdentityList();
+  const list=document.getElementById('identity-list');if(list)list.scrollTop=identityListTop;
+  if(identityAck){
+    const pane=document.getElementById('transcript-reading');if(pane)pane.scrollTop=readingTop;
+    updateIdentityControls(identityError||('« '+pendingIdentityName+' » : dictionnaire enregistré.'));
+    pendingIdentityName='';
+  }else if(!sameVideo)pendingIdentityName='';
   updateOcrControls(ocrAcknowledged&&!newerOcrDraft?'Transcription OCR sauvegardée · Personnes actualisées.':'');
   appliedRevision=payload.revision;
   fitDashboard();fitVideo();
@@ -7965,6 +8224,65 @@ def discard_original_transcript(record):
     return changed
 
 
+def corrected_dictionary_rows(rows,kind,name):
+    name=" ".join(name.strip().split())
+    key=normalized(name)
+    if kind not in {"prenom","identite","exclusion"} or not 1<=len(name)<=85 or not any(c.isalpha() for c in name) or re.search(r"[\[\]{}<>;=\r\n]",name) or name[0] in "+-@":
+        raise ValueError("Saisissez un prénom, une identité ou un texte à exclure valide.")
+    rows=list(rows)
+    config=parse_dictionary_rows(rows)
+    if kind=="exclusion":
+        if key not in config[8]:rows.append(("Exclusion",name,"","","",""))
+    else:
+        # Réajouter une expression annule son exclusion explicite.
+        rows=[row for row in rows if not(normalized(row[0])=="exclusion" and normalized(row[1])==key)]
+        config=parse_dictionary_rows(rows)
+        if kind=="prenom":
+            index=next((i for i,row in enumerate(rows) if normalized(row[0])=="prenom" and normalized(row[1])==key),None)
+            if index is None:rows.append(("Prénom",name,"","Oui","",""))
+            else:rows[index]=(*rows[index][:3],"Oui",*rows[index][4:])
+        else:
+            canonical=config[5].get(key)
+            if canonical:
+                for i,row in enumerate(rows):
+                    if normalized(row[0])=="identite" and normalized(row[1])==normalized(canonical):
+                        rows[i]=(*row[:4],"Oui",row[5])
+            else:rows.append(("Identité",name,"","","Oui",""))
+    parse_dictionary_rows(rows)
+    return tuple(rows)
+
+
+def identity_edit_worker(vid,existing,status,nonce,kind,name):
+    """Une seule écriture atomique du classeur, sans altérer la transcription."""
+    record=copy.deepcopy(existing)
+    with LIBRARY_EXPORT_LOCK:
+        original=read_dictionary_rows(LIBRARY_XLSX)
+        professions=read_professions(LIBRARY_XLSX)
+        stamp=workbook_file_stamp(LIBRARY_XLSX)
+        try:
+            rows=corrected_dictionary_rows(original,kind,name)
+            apply_dictionary_rows(rows,professions)
+            with status["lock"]:status["text"]="Actualisation des personnes mentionnées…"
+            # Conserver les personnes saisies à la main ; les exclusions les filtrent
+            # aussi et les nouveaux noms explicites complètent la liste.
+            for field in ("people_signature","verified_person_details","verified_people","verification_signature","verification_note"):
+                record.pop(field,None)
+            ensure_people(record)
+            record["ocr_people"]=recover_screen_people(record)
+            record["transcript_edit_nonce"]=nonce
+            record["transcript_edit_action"]="identity"
+            record.pop("transcript_identity_error",None)
+            if workbook_file_stamp(LIBRARY_XLSX)!=stamp:raise ValueError("Le classeur a changé. Réessayez.")
+            save_record(record,dictionary_rows=rows)
+            with status["lock"]:status["saved"]=True
+        except Exception as exc:
+            apply_dictionary_rows(original,professions)
+            record=copy.deepcopy(existing)
+            record["transcript_edit_nonce"]=nonce
+            record["transcript_identity_error"]="Correction non enregistrée : "+("fermez Excel puis réessayez." if isinstance(exc,PermissionError) else str(exc)[:160])
+    return record
+
+
 def transcript_edit_worker(vid,existing,status,text,nonce,mode="regenerate"):
     refresh_dictionary()
     record=copy.deepcopy(existing)
@@ -7986,6 +8304,7 @@ def transcript_edit_worker(vid,existing,status,text,nonce,mode="regenerate"):
         record["transcript_corrections"]=[]
     if record.get("transcript_manual") is not None:
         discard_original_transcript(record)
+    record.pop("transcript_identity_error",None)
     record["transcript_edit_nonce"]=nonce
     record["transcript_edit_action"]=mode
     # Enregistrer le texte et les identités recalculées ensemble, sans recherche externe.
@@ -8037,14 +8356,18 @@ def submit_transcript_edit():
         text=payload.get("text");nonce=payload.get("nonce");mode=payload.get("mode","regenerate")
         if (payload.get("id")!=vid or not existing or existing.get("id")!=vid
             or not isinstance(text,str) or len(text)>4000000 or (mode in ("save","punctuate","regenerate") and not text.strip())
-            or not isinstance(nonce,str) or not nonce.isdigit() or mode not in ("save","punctuate","regenerate","ocr_save","ocr_regenerate")):raise ValueError()
+            or not isinstance(nonce,str) or not nonce.isdigit() or mode not in ("save","punctuate","regenerate","ocr_save","ocr_regenerate","identity")):raise ValueError()
+        if mode=="identity" and (payload.get("kind") not in {"prenom","identite","exclusion"} or not isinstance(payload.get("name"),str) or not 1<=len(payload["name"])<=85):raise ValueError()
     except (ValueError,TypeError,AttributeError,UnicodeError):
         st.session_state["analysis_error"]="Transcription : ouvrez une vidéo analysée et saisissez un texte valide."
         return
     st.session_state["analysis_error"]=""
     status={"lock":threading.Lock(),"text":"Sauvegarde de la transcription OCR…" if mode=="ocr_save" else "Sauvegarde de la transcription…" if mode in ("save","punctuate") else "Régénération des personnes mentionnées…"}
-    worker=ocr_edit_worker if mode.startswith("ocr_") else transcript_edit_worker
-    future=analysis_pool().submit(worker,vid,existing,status,text,nonce,mode)
+    if mode=="identity":
+        future=analysis_pool().submit(identity_edit_worker,vid,existing,status,nonce,payload["kind"],payload["name"])
+    else:
+        worker=ocr_edit_worker if mode.startswith("ocr_") else transcript_edit_worker
+        future=analysis_pool().submit(worker,vid,existing,status,text,nonce,mode)
     st.session_state["analysis_job"]={"id":vid,"status":status,"future":future,"kind":"transcript_edit"}
 
 
